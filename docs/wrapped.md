@@ -1,8 +1,8 @@
-# Handoff: Mark / HealthyBot Wrapped (2027+)
+# Mark / HealthyBot Wrapped (2027+)
 
 ## Overview
 
-A year-end **Mark / HealthyBot Wrapped** system has been implemented for **2027 and future years**, generating a dynamic `900×1600` PNG poster per user via pure-Rust SVG rasterization (`resvg` + bundled OFL fonts in `assets/fonts/`).
+A year-end **Mark / HealthyBot Wrapped** system generates a dynamic `900×1600` PNG poster per user via pure-Rust SVG rasterization (`resvg` + bundled OFL fonts in `assets/fonts/`).
 
 ### Key Files
 - **Migration**: `migrations/20261208000000_wrapped_stats.sql` — 6 year-scoped SQLite tables (`user_yearly_stats`, `user_monthly_stats`, `user_hourly_stats`, `user_yearly_words`, `user_yearly_channel_stats`, `wrapped_cache`).
@@ -33,10 +33,9 @@ Do **not** rely solely on:
      ```
    - For top-N items or distributions (e.g., top channels, top reactions, top games), add a compact `(user_id, year, <key>)` aggregate table rather than logging raw events.
 2. **Timezone & Cutoff Freeze Convention**:
-   - Always bucket `year` (and any `month`/`hour`/`date`) in **`Europe/Amsterdam`** and gate recording on `data.wrapped_recording_year(now_ams).await` so activity on or after `wrapped_unlock_date` (e.g. `12-10`) does not mutate the frozen year:
+   - Always bucket `year` (and any `month`/`hour`/`date`) in **`Europe/Amsterdam`** and gate recording on `data.current_wrapped_recording_year().await` (or `data.wrapped_recording_year(now_ams).await`) so activity on or after `wrapped_unlock_date` (e.g. `12-01`) does not mutate the frozen year:
      ```rust
-     let now_ams = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Amsterdam);
-     if let Some(year) = data.wrapped_recording_year(now_ams).await {
+     if let Some(year) = data.current_wrapped_recording_year().await {
          let _ = wrapped::db::record_...(&data.db_pool, &user_id, year).await;
      }
      ```
@@ -57,7 +56,7 @@ Do **not** rely solely on:
   ```powershell
   cargo test --test wrapped_tests
   ```
-- **Render local 3-user preview PNGs** (Gold, Electric Sky, Signal Coral):
+- **Render local 3-user preview PNGs** (Solar Gold, Electric Sky, Signal Coral):
   ```powershell
   $env:WRAPPED_PREVIEW_DIR = "."
   cargo test --test wrapped_tests test_render_wrapped_preview_png

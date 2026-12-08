@@ -1,6 +1,6 @@
 use super::{is_server_admin, Context, Error, HOF_ROLE_ID};
 use crate::pagination::paginate;
-use crate::{create_embed, db, truncate_str, user_error, wrapped};
+use crate::{create_embed, db, now_amsterdam, truncate_str, user_error, wrapped};
 use chrono::{LocalResult, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Europe::Amsterdam;
 use poise::serenity_prelude as serenity;
@@ -113,31 +113,20 @@ pub async fn remind_cmd(
                 }
             };
 
-            let reminder_res: Result<db::Reminder, _> =
-                sqlx::query_as::<_, db::Reminder>("SELECT * FROM reminder WHERE id = ?")
-                    .bind(id)
-                    .fetch_one(pool)
-                    .await;
-
-            match reminder_res {
-                Ok(reminder) => {
+            match db::get_reminder(pool, id).await {
+                Ok(Some(reminder)) => {
                     if reminder.owner_discord_id != user_id {
                         unauthorized_ids.push(id.to_string());
                         continue;
                     }
 
-                    if sqlx::query("DELETE FROM reminder WHERE id = ?")
-                        .bind(id)
-                        .execute(pool)
-                        .await
-                        .is_ok()
-                    {
+                    if db::delete_reminder(pool, id).await.unwrap_or(false) {
                         removed_ids.push(id.to_string());
                     } else {
                         failed_ids.push(id.to_string());
                     }
                 }
-                Err(_) => {
+                Ok(None) | Err(_) => {
                     failed_ids.push(id.to_string());
                 }
             }
@@ -185,18 +174,13 @@ pub async fn remind_cmd(
             }
         }
 
-        let mut reminders: Vec<db::Reminder> = if invoked_name == "reminders" {
-            sqlx::query_as::<_, db::Reminder>("SELECT * FROM reminder")
-                .fetch_all(pool)
-                .await?
+        let mut reminders = if invoked_name == "reminders" {
+            db::get_all_reminders(pool).await?
         } else {
-            sqlx::query_as::<_, db::Reminder>("SELECT * FROM reminder WHERE owner_discord_id = ?")
-                .bind(&user_id)
-                .fetch_all(pool)
-                .await?
+            db::get_user_reminders(pool, &user_id).await?
         };
 
-        let now_ams = Utc::now().with_timezone(&Amsterdam);
+        let now_ams = now_amsterdam();
         if let Some(f) = filter {
             reminders.retain(|r| {
                 let r_date_ams = r.date_utc().with_timezone(&Amsterdam).date_naive();
@@ -282,12 +266,13 @@ pub async fn remind_cmd(
         let mut created = 0;
 
         for r in reminders {
-            sqlx::query("INSERT INTO reminder (message, date, owner_discord_id) VALUES (?, ?, ?)")
-                .bind(r.message)
-                .bind(r.datetime_utc.timestamp_millis())
-                .bind(&user_id)
-                .execute(pool)
-                .await?;
+            db::create_reminder(
+                pool,
+                &r.message,
+                r.datetime_utc.timestamp_millis(),
+                &user_id,
+            )
+            .await?;
             created += 1;
         }
 
@@ -295,8 +280,7 @@ pub async fn remind_cmd(
             return Err(user_error("Failed to parse reminder. Make sure the formatting is correct (eg. 30-09-2022 19:24 message)."));
         }
 
-        let now_ams = Utc::now().with_timezone(&Amsterdam);
-        if let Some(year) = ctx.data().wrapped_recording_year(now_ams).await {
+        if let Some(year) = ctx.data().current_wrapped_recording_year().await {
             let _ = wrapped::db::record_reminder_create(pool, &user_id, year, created as i64).await;
         }
 

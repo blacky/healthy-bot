@@ -1,3 +1,6 @@
+//! Mark / HealthyBot Wrapped (2027+): year-scoped stats domain types, word
+//! filtering, streak math, chronotype detection, cutoff date gating, and mock previews.
+
 pub mod db;
 pub mod palette;
 pub mod render;

@@ -1,3 +1,7 @@
+//! SQLite persistence layer: row structs and typed SQLx query helpers for
+//! users, reminders, settings, user memory facts, API usage, and tags.
+
+use crate::settings;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::SqlitePool;
@@ -66,6 +70,73 @@ pub async fn set_setting(pool: &SqlitePool, key: &str, value: &str) -> sqlx::Res
     Ok(())
 }
 
+pub async fn get_all_settings(pool: &SqlitePool) -> sqlx::Result<Vec<Setting>> {
+    sqlx::query_as::<_, Setting>("SELECT k, v FROM setting")
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn delete_legacy_settings(pool: &SqlitePool) -> sqlx::Result<u64> {
+    let res =
+        sqlx::query("DELETE FROM setting WHERE k LIKE 'food_%' OR k = 'bday_announce_channel'")
+            .execute(pool)
+            .await?;
+    Ok(res.rows_affected())
+}
+
+/// Read a known string setting from SQLite, falling back to its canonical default in [`settings::KNOWN_SETTINGS`].
+pub async fn get_setting_or_default(pool: &SqlitePool, key: &str) -> String {
+    get_setting(pool, key)
+        .await
+        .unwrap_or_else(|| settings::default_str(key).unwrap_or("").to_string())
+}
+
+/// Read a known `u64` setting from SQLite, falling back to its canonical default.
+pub async fn get_setting_u64_or_default(pool: &SqlitePool, key: &str) -> u64 {
+    let default = settings::default_u64(key, 0);
+    get_setting(pool, key)
+        .await
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Read a known `u32` setting from SQLite, falling back to its canonical default.
+pub async fn get_setting_u32_or_default(pool: &SqlitePool, key: &str) -> u32 {
+    let default = settings::default_u32(key, 0);
+    get_setting(pool, key)
+        .await
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Read a known boolean setting from SQLite, falling back to its canonical default.
+pub async fn get_setting_bool_or_default(pool: &SqlitePool, key: &str) -> bool {
+    let default = settings::default_bool(key, false);
+    get_setting(pool, key)
+        .await
+        .map(|v| settings::parse_bool(&v, default))
+        .unwrap_or(default)
+}
+
+/// Resolve a feature-specific OpenAI model setting from SQLite, falling back to
+/// `"ai_chat_model"` and its canonical default.
+pub async fn resolve_model(pool: &SqlitePool, override_key: &str) -> String {
+    if let Some(m) = get_setting(pool, override_key)
+        .await
+        .filter(|v| !v.trim().is_empty())
+    {
+        return m;
+    }
+    get_setting(pool, "ai_chat_model")
+        .await
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| {
+            settings::default_str("ai_chat_model")
+                .unwrap_or("gpt-4o")
+                .to_string()
+        })
+}
+
 pub async fn get_user(pool: &SqlitePool, discord_id: &str) -> Option<User> {
     sqlx::query_as::<_, User>("SELECT * FROM users WHERE discord_id = ?")
         .bind(discord_id)
@@ -113,6 +184,81 @@ pub async fn upsert_user_last_message(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+pub async fn toggle_user_authorized(pool: &SqlitePool, discord_id: &str) -> sqlx::Result<()> {
+    sqlx::query("UPDATE users SET authorized = NOT authorized WHERE discord_id = ?")
+        .bind(discord_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn delete_user(pool: &SqlitePool, discord_id: &str) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM users WHERE discord_id = ?")
+        .bind(discord_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn get_inactive_users(pool: &SqlitePool, limit: i64) -> sqlx::Result<Vec<User>> {
+    sqlx::query_as::<_, User>("SELECT * FROM users ORDER BY last_message ASC LIMIT ?")
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn get_reminder(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<Reminder>> {
+    sqlx::query_as::<_, Reminder>("SELECT * FROM reminder WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn get_all_reminders(pool: &SqlitePool) -> sqlx::Result<Vec<Reminder>> {
+    sqlx::query_as::<_, Reminder>("SELECT * FROM reminder")
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn get_all_reminders_ordered(pool: &SqlitePool) -> sqlx::Result<Vec<Reminder>> {
+    sqlx::query_as::<_, Reminder>("SELECT * FROM reminder ORDER BY date ASC")
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn get_user_reminders(
+    pool: &SqlitePool,
+    owner_discord_id: &str,
+) -> sqlx::Result<Vec<Reminder>> {
+    sqlx::query_as::<_, Reminder>("SELECT * FROM reminder WHERE owner_discord_id = ?")
+        .bind(owner_discord_id)
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn create_reminder(
+    pool: &SqlitePool,
+    message: &str,
+    date_ms: i64,
+    owner_discord_id: &str,
+) -> sqlx::Result<()> {
+    sqlx::query("INSERT INTO reminder (message, date, owner_discord_id) VALUES (?, ?, ?)")
+        .bind(message)
+        .bind(date_ms)
+        .bind(owner_discord_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn delete_reminder(pool: &SqlitePool, id: i64) -> sqlx::Result<bool> {
+    let res = sqlx::query("DELETE FROM reminder WHERE id = ?")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected() > 0)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]

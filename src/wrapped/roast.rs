@@ -1,5 +1,6 @@
 use super::{format_compact, format_number, WrappedBlurb, WrappedStats, MONTH_NAMES_FULL};
-use crate::openai::{ChatMessage, ChatMessageRequestContent, OpenAIClient};
+use crate::openai::{parse_json_object, ChatMessage, ChatMessageRequestContent, OpenAIClient};
+use crate::truncate_str;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -143,7 +144,7 @@ pub async fn generate_roast_blurb(
                 .first()
                 .map(|c| c.message.content_text())
                 .unwrap_or("");
-            if let Some(parsed) = parse_roast_json(raw) {
+            if let Ok(parsed) = parse_json_object::<RoastResponse>(raw) {
                 let vibe_title = sanitize_blurb_text(&parsed.vibe_title, 36);
                 let roast_text = sanitize_blurb_text(&parsed.roast, 210);
                 if !vibe_title.is_empty() && !roast_text.is_empty() {
@@ -166,33 +167,6 @@ pub async fn generate_roast_blurb(
     }
 }
 
-fn parse_roast_json(raw: &str) -> Option<RoastResponse> {
-    let trimmed = raw.trim();
-    // Strip optional ```json ... ``` fences.
-    let without_fences = trimmed
-        .strip_prefix("```json")
-        .or_else(|| trimmed.strip_prefix("```"))
-        .unwrap_or(trimmed)
-        .trim();
-    let without_fences = without_fences
-        .strip_suffix("```")
-        .unwrap_or(without_fences)
-        .trim();
-
-    if let Ok(parsed) = serde_json::from_str::<RoastResponse>(without_fences) {
-        return Some(parsed);
-    }
-
-    // Fallback: slice between first '{' and last '}'.
-    let start = without_fences.find('{')?;
-    let end = without_fences.rfind('}')?;
-    if end > start {
-        serde_json::from_str::<RoastResponse>(&without_fences[start..=end]).ok()
-    } else {
-        None
-    }
-}
-
 fn sanitize_blurb_text(input: &str, max_chars: usize) -> String {
     let collapsed = input
         .split_whitespace()
@@ -200,13 +174,5 @@ fn sanitize_blurb_text(input: &str, max_chars: usize) -> String {
         .join(" ")
         .trim_matches('"')
         .to_string();
-    let chars: Vec<char> = collapsed.chars().collect();
-    if chars.len() <= max_chars {
-        collapsed
-    } else {
-        let mut s: String = chars[..max_chars.saturating_sub(1)].iter().collect();
-        s = s.trim_end().to_string();
-        s.push('…');
-        s
-    }
+    truncate_str(&collapsed, max_chars).into_owned()
 }

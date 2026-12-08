@@ -149,3 +149,38 @@ fn is_public_ip_blocks_internal_and_allows_public() {
         assert!(is_public_ip(ip), "expected {} to be allowed", addr);
     }
 }
+
+#[test]
+fn parse_json_object_handles_plain_fenced_and_prose() {
+    use healthy_bot::openai::parse_json_object;
+    use serde::Deserialize;
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct Sample {
+        key: String,
+    }
+
+    let plain: Sample = parse_json_object(r#"{"key":"ok"}"#).unwrap();
+    assert_eq!(plain.key, "ok");
+
+    let fenced: Sample = parse_json_object("```json\n{\"key\":\"fenced\"}\n```").unwrap();
+    assert_eq!(fenced.key, "fenced");
+
+    let prose: Sample = parse_json_object("Sure, here it is: {\"key\":\"salvaged\"}!").unwrap();
+    assert_eq!(prose.key, "salvaged");
+
+    assert!(parse_json_object::<Sample>("").is_err());
+    assert!(parse_json_object::<Sample>("{\"key\": ").is_err());
+}
+
+#[test]
+fn model_supports_vision_matches_expected_families() {
+    use healthy_bot::openai::model_supports_vision;
+
+    assert!(model_supports_vision("gpt-4o"));
+    assert!(model_supports_vision("gpt-4o-mini"));
+    assert!(model_supports_vision("gpt-5.1"));
+    assert!(model_supports_vision("o1"));
+    assert!(model_supports_vision("o3-mini"));
+    assert!(!model_supports_vision("gpt-3.5-turbo"));
+}

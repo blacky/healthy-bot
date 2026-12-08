@@ -1,3 +1,6 @@
+//! HealthyBot library crate: shared application state, error visibility types,
+//! Discord UI factories, cooldown/timezone helpers, and domain submodules.
+
 pub mod chime;
 pub mod commands;
 pub mod db;
@@ -84,8 +87,54 @@ impl Data {
         let cache = self.settings_cache.read().await;
         cache
             .get(key)
-            .map(|v| v.trim().to_lowercase() == "true")
+            .map(|v| settings::parse_bool(v, default))
             .unwrap_or(default)
+    }
+
+    /// Read a known string setting from cache, falling back to its canonical default in [`settings::KNOWN_SETTINGS`].
+    pub async fn setting_str(&self, key: &str) -> String {
+        self.get_setting_or(key, settings::default_str(key).unwrap_or(""))
+            .await
+    }
+
+    /// Read a known `u64` setting from cache, falling back to its canonical default in [`settings::KNOWN_SETTINGS`].
+    pub async fn setting_u64(&self, key: &str) -> u64 {
+        self.get_setting_u64(key, settings::default_u64(key, 0))
+            .await
+    }
+
+    /// Read a known `u32` setting from cache, falling back to its canonical default in [`settings::KNOWN_SETTINGS`].
+    pub async fn setting_u32(&self, key: &str) -> u32 {
+        self.get_setting_u32(key, settings::default_u32(key, 0))
+            .await
+    }
+
+    /// Read a known `f64` setting from cache, falling back to its canonical default in [`settings::KNOWN_SETTINGS`].
+    pub async fn setting_f64(&self, key: &str) -> f64 {
+        self.get_setting_f64(key, settings::default_f64(key, 0.0))
+            .await
+    }
+
+    /// Read a known boolean setting from cache, falling back to its canonical default in [`settings::KNOWN_SETTINGS`].
+    pub async fn setting_bool(&self, key: &str) -> bool {
+        self.get_setting_bool(key, settings::default_bool(key, false))
+            .await
+    }
+
+    /// Resolve a feature-specific OpenAI model setting (e.g. `"memory_model"` or
+    /// `"random_chime_model"`), falling back to `"ai_chat_model"` and its canonical default.
+    pub async fn resolve_model(&self, override_key: &str) -> String {
+        let cache = self.settings_cache.read().await;
+        cache
+            .get(override_key)
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| cache.get("ai_chat_model").filter(|v| !v.trim().is_empty()))
+            .cloned()
+            .unwrap_or_else(|| {
+                settings::default_str("ai_chat_model")
+                    .unwrap_or("gpt-4o")
+                    .to_string()
+            })
     }
 
     /// Update a setting in both the SQLite database and the in-memory cache.
@@ -103,14 +152,72 @@ impl Data {
         &self,
         now_ams: chrono::DateTime<chrono_tz::Tz>,
     ) -> Option<i32> {
-        let unlock_date = self
-            .get_setting_or(
-                "wrapped_unlock_date",
-                settings::default_str("wrapped_unlock_date").unwrap_or("12-01"),
-            )
-            .await;
+        let unlock_date = self.setting_str("wrapped_unlock_date").await;
         wrapped::active_recording_year(now_ams, &unlock_date)
     }
+
+    /// Return the active Wrapped recording year for the current `Europe/Amsterdam` time.
+    pub async fn current_wrapped_recording_year(&self) -> Option<i32> {
+        self.wrapped_recording_year(now_amsterdam()).await
+    }
+}
+
+/// Return the current timestamp in the bot's canonical `Europe/Amsterdam` timezone.
+pub fn now_amsterdam() -> chrono::DateTime<chrono_tz::Tz> {
+    chrono::Utc::now().with_timezone(&chrono_tz::Europe::Amsterdam)
+}
+
+/// Check and atomically consume a global cooldown mutex.
+///
+/// Returns `None` if the action is permitted (recording `Instant::now()`), or
+/// `Some(remaining_secs)` if the cooldown window has not yet elapsed.
+pub async fn check_cooldown(
+    last: &tokio::sync::Mutex<Option<std::time::Instant>>,
+    cooldown_secs: u64,
+) -> Option<u64> {
+    if cooldown_secs == 0 {
+        return None;
+    }
+    let mut guard = last.lock().await;
+    if let Some(prev) = *guard {
+        let elapsed = prev.elapsed().as_secs();
+        if elapsed < cooldown_secs {
+            return Some(cooldown_secs.saturating_sub(elapsed).max(1));
+        }
+    }
+    *guard = Some(std::time::Instant::now());
+    None
+}
+
+/// Build a Discord [`serenity::ActivityData`] from a status type string and message.
+pub fn parse_activity(activity_type: &str, message: &str) -> Option<serenity::ActivityData> {
+    match activity_type {
+        "playing" => Some(serenity::ActivityData::playing(message)),
+        "watching" => Some(serenity::ActivityData::watching(message)),
+        "listening" => Some(serenity::ActivityData::listening(message)),
+        "competing" => Some(serenity::ActivityData::competing(message)),
+        "custom" => Some(serenity::ActivityData::custom(message)),
+        _ => None,
+    }
+}
+
+/// Resolve a user's preferred display name: explicit member nick → guild nick cache → global name → username.
+pub fn resolve_display_name(
+    user: &serenity::User,
+    member_nick: Option<&str>,
+    guild_nicks: &HashMap<u64, String>,
+) -> String {
+    member_nick
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .or_else(|| guild_nicks.get(&user.id.get()).cloned())
+        .or_else(|| {
+            user.global_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+        })
+        .unwrap_or_else(|| user.name.clone())
 }
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -152,6 +259,11 @@ pub fn create_embed_with_color(title: &str, color: u32) -> serenity::builder::Cr
 /// while blocking `@everyone`, `@here`, and role pings.
 pub fn safe_allowed_mentions() -> serenity::builder::CreateAllowedMentions {
     serenity::builder::CreateAllowedMentions::new().all_users(true)
+}
+
+/// Allowed-mentions policy that suppresses all pings (used for silent admin/memory confirmations).
+pub fn no_allowed_mentions() -> serenity::builder::CreateAllowedMentions {
+    serenity::builder::CreateAllowedMentions::new().empty_users()
 }
 
 /// Truncate `s` to at most `max` characters (Unicode scalar values, which is how

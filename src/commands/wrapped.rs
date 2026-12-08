@@ -1,9 +1,12 @@
-use super::{is_user_admin, Context, Error};
+use super::{is_user_admin, reply_cooldown_ephemeral, Context, Error};
 use crate::openai::read_bounded_bytes;
-use crate::{db, safe_allowed_mentions, settings, user_error, wrapped};
+use crate::{
+    check_cooldown, db, now_amsterdam, resolve_display_name, safe_allowed_mentions, user_error,
+    wrapped,
+};
 use chrono::Utc;
-use chrono_tz::Europe::Amsterdam;
 use poise::serenity_prelude as serenity;
+use std::collections::HashMap;
 
 /// Maximum avatar image size we will download (4 MiB).
 const MAX_AVATAR_BYTES: usize = 4 * 1024 * 1024;
@@ -43,21 +46,9 @@ pub async fn wrapped(
     }
 
     // Availability & date gate (admins always bypass).
-    let now_ams = Utc::now().with_timezone(&Amsterdam);
-    let enabled = ctx
-        .data()
-        .get_setting_bool(
-            "wrapped_enabled",
-            settings::default_bool("wrapped_enabled", true),
-        )
-        .await;
-    let unlock_date = ctx
-        .data()
-        .get_setting_or(
-            "wrapped_unlock_date",
-            settings::default_str("wrapped_unlock_date").unwrap_or("12-01"),
-        )
-        .await;
+    let now_ams = now_amsterdam();
+    let enabled = ctx.data().setting_bool("wrapped_enabled").await;
+    let unlock_date = ctx.data().setting_str("wrapped_unlock_date").await;
 
     let target_year = if preview_mode {
         year.unwrap_or(2027)
@@ -68,40 +59,9 @@ pub async fn wrapped(
 
     // Cooldown check (admins bypass when testing/previewing).
     if !is_admin {
-        let cooldown_secs = ctx
-            .data()
-            .get_setting_u64(
-                "wrapped_cooldown_seconds",
-                settings::default_u64("wrapped_cooldown_seconds", 30),
-            )
-            .await;
-
-        let remaining = {
-            let mut last_inv = ctx.data().last_wrapped.lock().await;
-            if let Some(prev) = *last_inv {
-                let elapsed = prev.elapsed().as_secs();
-                if elapsed < cooldown_secs {
-                    Some(cooldown_secs.saturating_sub(elapsed).max(1))
-                } else {
-                    *last_inv = Some(std::time::Instant::now());
-                    None
-                }
-            } else {
-                *last_inv = Some(std::time::Instant::now());
-                None
-            }
-        };
-
-        if let Some(rem) = remaining {
-            if matches!(ctx, poise::Context::Application(_)) {
-                let _ = ctx
-                    .send(
-                        poise::CreateReply::default()
-                            .content(format!("Wrapped is on cooldown. Please wait {}s.", rem))
-                            .ephemeral(true),
-                    )
-                    .await;
-            }
+        let cooldown_secs = ctx.data().setting_u64("wrapped_cooldown_seconds").await;
+        if let Some(rem) = check_cooldown(&ctx.data().last_wrapped, cooldown_secs).await {
+            reply_cooldown_ephemeral(ctx, "Wrapped", rem).await;
             return Ok(());
         }
     }
@@ -171,13 +131,7 @@ pub async fn wrapped(
                 let (blurb, tokens) = if restricted {
                     (wrapped::roast::fallback_blurb(&stats, markov_quote), 0)
                 } else {
-                    let chat_model = ctx
-                        .data()
-                        .get_setting_or(
-                            "ai_chat_model",
-                            settings::default_str("ai_chat_model").unwrap_or("gpt-4o"),
-                        )
-                        .await;
+                    let chat_model = ctx.data().setting_str("ai_chat_model").await;
                     let facts = if db::is_opted_out(&ctx.data().db_pool, &target_id_str).await {
                         Vec::new()
                     } else {
@@ -260,17 +214,13 @@ async fn resolve_member_profile(
     ctx: Context<'_>,
     user: &serenity::User,
 ) -> (String, Option<u32>, Option<String>) {
-    let mut display_name = None;
+    let mut member_nick = None;
     let mut role_color_rgb = None;
     let mut guild_avatar_url = None;
 
     if let Some(guild_id) = ctx.guild_id() {
         if let Ok(member) = guild_id.member(ctx.http(), user.id).await {
-            if let Some(ref nick) = member.nick {
-                if !nick.trim().is_empty() {
-                    display_name = Some(nick.clone());
-                }
-            }
+            member_nick = member.nick.clone();
             if let Some(colour) = member.colour(ctx.cache()) {
                 if colour.0 != 0 {
                     role_color_rgb = Some(colour.0);
@@ -280,15 +230,7 @@ async fn resolve_member_profile(
         }
     }
 
-    let final_name = display_name
-        .or_else(|| {
-            user.global_name
-                .as_ref()
-                .filter(|g| !g.trim().is_empty())
-                .cloned()
-        })
-        .unwrap_or_else(|| user.name.clone());
-
+    let final_name = resolve_display_name(user, member_nick.as_deref(), &HashMap::new());
     (final_name, role_color_rgb, guild_avatar_url)
 }
 

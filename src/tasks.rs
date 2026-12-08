@@ -1,5 +1,11 @@
+//! Background Tokio tasks: periodic reminder announcements, daily reminder
+//! voice-channel reconciliation, and scheduled main-channel memory extraction.
+
 use crate::openai::OpenAIClient;
-use crate::{create_embed, db, memory, safe_allowed_mentions, settings, truncate_str, wrapped};
+use crate::{
+    create_embed, db, memory, now_amsterdam, resolve_display_name, safe_allowed_mentions,
+    truncate_str, wrapped, Error,
+};
 use chrono::{Datelike, TimeZone, Utc};
 use chrono_tz::Europe::Amsterdam;
 use serenity::all::{ChannelId, ChannelType, GetMessages, GuildId, Http, Message};
@@ -50,13 +56,10 @@ pub async fn start_tasks(pool: SqlitePool, http: Arc<Http>, openai: OpenAIClient
     let http_clone = http.clone();
     tokio::spawn(async move {
         loop {
-            let interval_secs = db::get_setting(&pool_clone, "memory_extraction_interval_seconds")
-                .await
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or_else(|| {
-                    settings::default_u64("memory_extraction_interval_seconds", 3600)
-                })
-                .max(60); // never hammer the API with a tiny/zero interval
+            let interval_secs =
+                db::get_setting_u64_or_default(&pool_clone, "memory_extraction_interval_seconds")
+                    .await
+                    .max(60); // never hammer the API with a tiny/zero interval
             tokio::time::sleep(Duration::from_secs(interval_secs)).await;
             if let Err(e) = extract_memory(&pool_clone, &http_clone, &openai).await {
                 log::error!("Error extracting memory: {:?}", e);
@@ -76,24 +79,6 @@ pub struct ExtractionResult {
     pub deleted: usize,
 }
 
-fn resolve_display_name(
-    user: &serenity::all::User,
-    member_nick: Option<&str>,
-    guild_nicks: &HashMap<u64, String>,
-) -> String {
-    member_nick
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.trim().to_string())
-        .or_else(|| guild_nicks.get(&user.id.get()).cloned())
-        .or_else(|| {
-            user.global_name
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| s.trim().to_string())
-        })
-        .unwrap_or_else(|| user.name.clone())
-}
-
 /// Extract and consolidate durable per-user facts from a chronological slice of Discord messages.
 /// Shared by both the hourly `main_text_channel` background task and direct `@Mark` chat extraction.
 pub async fn extract_memory_from_messages(
@@ -101,7 +86,7 @@ pub async fn extract_memory_from_messages(
     openai: &OpenAIClient,
     messages_chronological: &[Message],
     guild_nicks: &HashMap<u64, String>,
-) -> Result<ExtractionResult, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<ExtractionResult, Error> {
     if messages_chronological.is_empty() {
         return Ok(ExtractionResult {
             completed: true,
@@ -281,28 +266,9 @@ pub async fn extract_memory_from_messages(
         });
     };
 
-    let model = match db::get_setting(pool, "memory_model")
-        .await
-        .filter(|v| !v.trim().is_empty())
-    {
-        Some(m) => m,
-        None => db::get_setting(pool, "ai_chat_model")
-            .await
-            .unwrap_or_else(|| {
-                settings::default_str("ai_chat_model")
-                    .unwrap_or("gpt-4o")
-                    .to_string()
-            }),
-    };
-    let max_facts = db::get_setting(pool, "memory_max_facts_per_user")
-        .await
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or_else(|| settings::default_u32("memory_max_facts_per_user", 20));
-
-    let memory_max_tokens = db::get_setting(pool, "memory_max_tokens")
-        .await
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or_else(|| settings::default_u32("memory_max_tokens", 1000));
+    let model = db::resolve_model(pool, "memory_model").await;
+    let max_facts = db::get_setting_u32_or_default(pool, "memory_max_facts_per_user").await;
+    let memory_max_tokens = db::get_setting_u32_or_default(pool, "memory_max_tokens").await;
 
     let request = memory::build_extraction_messages_v2(&participants, &transcript);
     let response = openai
@@ -316,14 +282,8 @@ pub async fn extract_memory_from_messages(
 
     if let Some(usage) = &response.usage {
         let tokens_per_user = usage.total_tokens / (participants.len() as u32);
-        let now_ams = Utc::now().with_timezone(&Amsterdam);
-        let unlock_date = db::get_setting(pool, "wrapped_unlock_date")
-            .await
-            .unwrap_or_else(|| {
-                settings::default_str("wrapped_unlock_date")
-                    .unwrap_or("12-01")
-                    .to_string()
-            });
+        let now_ams = now_amsterdam();
+        let unlock_date = db::get_setting_or_default(pool, "wrapped_unlock_date").await;
         let wrapped_year = wrapped::active_recording_year(now_ams, &unlock_date);
         for p in &participants {
             let _ = db::record_memory_tokens(pool, &p.discord_id, tokens_per_user).await;
@@ -487,12 +447,8 @@ async fn extract_memory(
     pool: &SqlitePool,
     http: &Http,
     openai: &OpenAIClient,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let enabled = db::get_setting(pool, "memory_enabled")
-        .await
-        .map(|v| v.trim().to_lowercase() != "false")
-        .unwrap_or_else(|| settings::default_bool("memory_enabled", true));
-    if !enabled {
+) -> Result<(), Error> {
+    if !db::get_setting_bool_or_default(pool, "memory_enabled").await {
         return Ok(());
     }
 
@@ -517,22 +473,24 @@ async fn extract_memory(
         return Ok(());
     }
 
-    // Discord returns messages newest-first; sort descending to identify newest_id cleanly.
+    // Discord returns messages newest-first; sort descending and delegate cursor filtering.
     messages.sort_by_key(|m| std::cmp::Reverse(m.id));
-    let newest_id = messages[0].id.get();
+    let message_ids: Vec<u64> = messages.iter().map(|m| m.id.get()).collect();
+    let (unscanned_ids, next_cursor) =
+        memory::filter_unscanned_message_ids(&message_ids, last_scanned_id);
 
-    if let Some(last_id) = last_scanned_id {
-        if newest_id <= last_id {
-            log::debug!(
-                "Memory extraction: chat has not moved in channel {} (latest msg {} <= last scanned {}), skipping",
-                channel_id,
-                newest_id,
-                last_id
-            );
-            return Ok(());
-        }
-        messages.retain(|m| m.id.get() > last_id);
+    if unscanned_ids.is_empty() {
+        log::debug!(
+            "Memory extraction: chat has not moved in channel {} (last scanned {:?}), skipping",
+            channel_id,
+            last_scanned_id
+        );
+        return Ok(());
     }
+
+    let newest_id = next_cursor.unwrap_or(message_ids[0]);
+    let unscanned_set: HashSet<u64> = unscanned_ids.into_iter().collect();
+    messages.retain(|m| unscanned_set.contains(&m.id.get()));
 
     // Reverse into chronological (oldest-first) order for transcript building.
     messages.reverse();
@@ -578,15 +536,9 @@ async fn extract_memory(
     Ok(())
 }
 
-async fn announce_reminders(
-    pool: &SqlitePool,
-    http: &Http,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let now = chrono::Utc::now();
-    let all_reminders: Vec<db::Reminder> =
-        sqlx::query_as::<_, db::Reminder>("SELECT * FROM reminder")
-            .fetch_all(pool)
-            .await?;
+async fn announce_reminders(pool: &SqlitePool, http: &Http) -> Result<(), Error> {
+    let now = Utc::now();
+    let all_reminders = db::get_all_reminders(pool).await?;
 
     let reminders: Vec<db::Reminder> = all_reminders
         .into_iter()
@@ -604,10 +556,7 @@ async fn announce_reminders(
         .ok_or("main_text_channel not set")?;
     let channel_id: u64 = channel_id_str.parse()?;
 
-    let reminder_pings = db::get_setting(pool, "reminder_pings")
-        .await
-        .map(|v| v.trim().to_lowercase() == "true")
-        .unwrap_or_else(|| settings::default_bool("reminder_pings", true));
+    let reminder_pings = db::get_setting_bool_or_default(pool, "reminder_pings").await;
 
     // Chunk reminders to stay safely below Discord's 25-field / 6000-char embed limits.
     // Delete each chunk only after its message is successfully delivered.
@@ -638,10 +587,7 @@ async fn announce_reminders(
             Ok(_) => {
                 for reminder in chunk {
                     log::info!("Deleting processed reminder #{}", reminder.id);
-                    sqlx::query("DELETE FROM reminder WHERE id = ?")
-                        .bind(reminder.id)
-                        .execute(pool)
-                        .await?;
+                    db::delete_reminder(pool, reminder.id).await?;
                 }
             }
             Err(e) => {
@@ -657,10 +603,7 @@ async fn announce_reminders(
     Ok(())
 }
 
-async fn update_reminders_vc(
-    pool: &SqlitePool,
-    http: &Http,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn update_reminders_vc(pool: &SqlitePool, http: &Http) -> Result<(), Error> {
     let category_id_str = db::get_setting(pool, "reminder_category")
         .await
         .ok_or("reminder_category not set")?;
@@ -668,7 +611,7 @@ async fn update_reminders_vc(
     let guild_id_str = std::env::var("DISCORD_GUILD_ID")?;
     let guild_id: u64 = guild_id_str.parse()?;
 
-    let now_ams = Utc::now().with_timezone(&Amsterdam);
+    let now_ams = now_amsterdam();
     let Some(today_start) = Amsterdam
         .with_ymd_and_hms(now_ams.year(), now_ams.month(), now_ams.day(), 0, 0, 0)
         .earliest()
@@ -681,10 +624,7 @@ async fn update_reminders_vc(
     let today_start = today_start.with_timezone(&Utc);
     let today_end = today_start + chrono::Duration::days(1);
 
-    let all_reminders: Vec<db::Reminder> =
-        sqlx::query_as::<_, db::Reminder>("SELECT * FROM reminder ORDER BY date ASC")
-            .fetch_all(pool)
-            .await?;
+    let all_reminders = db::get_all_reminders_ordered(pool).await?;
 
     let reminders: Vec<db::Reminder> = all_reminders
         .into_iter()

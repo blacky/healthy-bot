@@ -1,3 +1,5 @@
+//! SQLite-backed per-user and global Markov chain storage and text generation.
+
 use flate2::read::GzDecoder;
 use rand::Rng;
 use serde::{Deserialize, Serialize};

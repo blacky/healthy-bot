@@ -1,4 +1,6 @@
-use crate::{Data, Error};
+//! Interactive Discord component helpers: embed pagination and confirmation dialogs.
+
+use crate::{create_embed_with_color, Data, Error};
 use poise::futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use std::future::Future;
@@ -132,4 +134,84 @@ where
     }
 
     Ok(())
+}
+
+/// Present a red warning confirmation dialog with Danger/Secondary buttons and
+/// wait up to 60 seconds for the invoking user to respond.
+///
+/// Automatically updates the message on cancellation or timeout and returns
+/// `Ok(None)`. When the user clicks confirm, returns `Ok(Some(interaction))`
+/// so the caller can perform the action and update the message via
+/// [`finish_interaction`].
+pub async fn confirm_dialog(
+    ctx: Context<'_>,
+    title: &str,
+    description: impl Into<String>,
+    confirm_label: &str,
+    cancel_message: &str,
+    timeout_message: &str,
+) -> Result<Option<serenity::ComponentInteraction>, Error> {
+    let embed = create_embed_with_color(title, 0xFF4444).description(description.into());
+
+    let components = vec![serenity::CreateActionRow::Buttons(vec![
+        serenity::CreateButton::new("confirm_action")
+            .label(confirm_label)
+            .style(serenity::ButtonStyle::Danger),
+        serenity::CreateButton::new("cancel_action")
+            .label("Cancel")
+            .style(serenity::ButtonStyle::Secondary),
+    ])];
+
+    let reply = ctx
+        .send(
+            poise::CreateReply::default()
+                .embed(embed)
+                .components(components),
+        )
+        .await?;
+
+    let mut collector = reply
+        .message()
+        .await?
+        .await_component_interactions(ctx)
+        .author_id(ctx.author().id)
+        .timeout(std::time::Duration::from_secs(60))
+        .stream();
+
+    if let Some(interaction) = collector.next().await {
+        if interaction.data.custom_id == "confirm_action" {
+            return Ok(Some(interaction));
+        }
+        finish_interaction(ctx, &interaction, cancel_message).await;
+    } else {
+        let _ = reply
+            .edit(
+                ctx,
+                poise::CreateReply::default()
+                    .content(timeout_message)
+                    .components(vec![]),
+            )
+            .await;
+    }
+
+    Ok(None)
+}
+
+/// Replace a confirmation dialog's embed and buttons with a plain completion message.
+pub async fn finish_interaction(
+    ctx: Context<'_>,
+    interaction: &serenity::ComponentInteraction,
+    content: impl Into<String>,
+) {
+    let _ = interaction
+        .create_response(
+            ctx,
+            serenity::CreateInteractionResponse::UpdateMessage(
+                serenity::CreateInteractionResponseMessage::new()
+                    .content(content.into())
+                    .embeds(vec![])
+                    .components(vec![]),
+            ),
+        )
+        .await;
 }

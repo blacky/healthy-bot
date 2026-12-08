@@ -1,3 +1,6 @@
+//! Pure tag template evaluation (`{user}`, `{nick}`, `{arg:N}`, `{range}`,
+//! `{set}`/`{get}`, `{if}`) and per-channel tag cooldown state machine.
+
 use poise::serenity_prelude as serenity;
 use rand::Rng;
 use std::collections::HashMap;

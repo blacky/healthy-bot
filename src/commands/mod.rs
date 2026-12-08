@@ -1,3 +1,6 @@
+//! Slash and prefix Discord commands, plus shared authorization, cooldown
+//! reply, and user-resolution helpers.
+
 // Poise 0.6's `#[poise::command(prefix_command)]` macro expansion (`_parse_prefix`)
 // triggers `unreachable_code` on Rust 1.100+.
 #![allow(unreachable_code)]
@@ -51,6 +54,23 @@ pub fn guild_id_or_default(ctx: Context<'_>) -> String {
     ctx.guild_id()
         .map(|g| g.to_string())
         .unwrap_or_else(|| DEFAULT_GUILD_ID.to_string())
+}
+
+/// Send an ephemeral cooldown notice for slash commands (no-op for prefix commands
+/// so spammy prefix invocations don't clutter chat).
+pub async fn reply_cooldown_ephemeral(ctx: Context<'_>, label: &str, remaining_secs: u64) {
+    if matches!(ctx, poise::Context::Application(_)) {
+        let _ = ctx
+            .send(
+                poise::CreateReply::default()
+                    .content(format!(
+                        "⏳ {} is on cooldown. Please wait {}s.",
+                        label, remaining_secs
+                    ))
+                    .ephemeral(true),
+            )
+            .await;
+    }
 }
 
 /// Whether the invoking user is a server admin: the guild owner, or a member

@@ -363,3 +363,36 @@ async fn test_get_facts_for_users_and_users_with_facts() {
     let users = db::get_users_with_facts(&pool).await.unwrap();
     assert_eq!(users, vec!["u1".to_string(), "u2".to_string()]);
 }
+
+#[tokio::test]
+async fn test_db_reminder_and_user_crud_helpers() {
+    let (pool, _temp) = setup_test_db().await;
+
+    db::create_user_if_not_exists(&pool, "u1").await.unwrap();
+    db::toggle_user_authorized(&pool, "u1").await.unwrap();
+    assert!(db::get_user(&pool, "u1").await.unwrap().authorized);
+    db::toggle_user_authorized(&pool, "u1").await.unwrap();
+    assert!(!db::get_user(&pool, "u1").await.unwrap().authorized);
+
+    db::create_reminder(&pool, "Second", 2_000_000_000_000, "u1")
+        .await
+        .unwrap();
+    db::create_reminder(&pool, "First", 1_000_000_000_000, "u2")
+        .await
+        .unwrap();
+
+    let ordered = db::get_all_reminders_ordered(&pool).await.unwrap();
+    assert_eq!(ordered.len(), 2);
+    assert_eq!(ordered[0].message, "First");
+    assert_eq!(ordered[1].message, "Second");
+
+    let u1_reminders = db::get_user_reminders(&pool, "u1").await.unwrap();
+    assert_eq!(u1_reminders.len(), 1);
+    let rid = u1_reminders[0].id;
+    assert_eq!(
+        db::get_reminder(&pool, rid).await.unwrap().unwrap().message,
+        "Second"
+    );
+    assert!(db::delete_reminder(&pool, rid).await.unwrap());
+    assert!(db::get_reminder(&pool, rid).await.unwrap().is_none());
+}

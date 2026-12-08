@@ -1,7 +1,7 @@
 # Random Chime — Future Work
 
 Potential additions and improvements to the spontaneous-interjection feature
-(`src/chime.rs` + `try_random_chime` in `src/main.rs`). Grounded in the current
+(`src/chime.rs` + `try_random_chime` in `src/events.rs`). Grounded in the current
 implementation's deliberate limitations; ordered roughly by value-to-effort
 within each section. Nothing here is committed to — it's a backlog.
 

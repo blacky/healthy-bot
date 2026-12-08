@@ -1,5 +1,5 @@
 use super::{is_user_admin, resolve_user, Context, Error};
-use crate::{create_embed, db, memory, truncate_str, user_error};
+use crate::{create_embed, db, memory, no_allowed_mentions, truncate_str, user_error};
 use poise::serenity_prelude as serenity;
 use serenity::builder::CreateEmbedFooter;
 
@@ -102,7 +102,7 @@ pub async fn execute_forget(
             poise::CreateReply::default()
                 .content(msg)
                 .ephemeral(true)
-                .allowed_mentions(serenity::builder::CreateAllowedMentions::new().empty_users()),
+                .allowed_mentions(no_allowed_mentions()),
         )
         .await?;
         return Ok(());
@@ -159,7 +159,7 @@ pub async fn execute_forget(
         poise::CreateReply::default()
             .content(truncate_str(&msg, 2000).into_owned())
             .ephemeral(true)
-            .allowed_mentions(serenity::builder::CreateAllowedMentions::new().empty_users()),
+            .allowed_mentions(no_allowed_mentions()),
     )
     .await?;
 
@@ -335,7 +335,7 @@ async fn handle_memory_insert(
                     user_name
                 ))
                 .ephemeral(true)
-                .allowed_mentions(serenity::builder::CreateAllowedMentions::new().empty_users()),
+                .allowed_mentions(no_allowed_mentions()),
         )
         .await?;
         return Ok(());
@@ -355,7 +355,7 @@ async fn handle_memory_insert(
         poise::CreateReply::default()
             .content(content)
             .ephemeral(true)
-            .allowed_mentions(serenity::builder::CreateAllowedMentions::new().empty_users()),
+            .allowed_mentions(no_allowed_mentions()),
     )
     .await?;
 
@@ -446,29 +446,8 @@ pub async fn memory_consolidate(
         return Ok(());
     }
 
-    let model = match ctx
-        .data()
-        .get_setting("memory_model")
-        .await
-        .filter(|v| !v.trim().is_empty())
-    {
-        Some(m) => m,
-        None => {
-            ctx.data()
-                .get_setting_or(
-                    "ai_chat_model",
-                    crate::settings::default_str("ai_chat_model").unwrap_or("gpt-4o"),
-                )
-                .await
-        }
-    };
-    let max_tokens = ctx
-        .data()
-        .get_setting_u32(
-            "memory_max_tokens",
-            crate::settings::default_u32("memory_max_tokens", 1000),
-        )
-        .await;
+    let model = ctx.data().resolve_model("memory_model").await;
+    let max_tokens = ctx.data().setting_u32("memory_max_tokens").await;
 
     let mut users_processed: usize = 0;
     let mut total_updated: usize = 0;
@@ -530,9 +509,8 @@ pub async fn memory_consolidate(
         };
 
         if let Some(usage) = &response.usage {
-            let now_ams = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Amsterdam);
             let _ = db::record_memory_tokens(pool, &uid, usage.total_tokens).await;
-            if let Some(year) = ctx.data().wrapped_recording_year(now_ams).await {
+            if let Some(year) = ctx.data().current_wrapped_recording_year().await {
                 let _ = crate::wrapped::db::record_memory_tokens_yearly(
                     pool,
                     &uid,
@@ -581,7 +559,7 @@ pub async fn memory_consolidate(
                 users_processed, total_updated, total_deleted
             ))
             .ephemeral(true)
-            .allowed_mentions(serenity::builder::CreateAllowedMentions::new().empty_users()),
+            .allowed_mentions(no_allowed_mentions()),
     )
     .await?;
 

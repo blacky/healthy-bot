@@ -1,6 +1,6 @@
 # Production stack for Komodo (or any Docker host).
 #
-# Unlike compose.yaml (which builds from source), this runs the image published
+# Unlike compose.dev.yaml (which builds from source), this runs the image published
 # to GHCR by CI. Both the image path and tag are overridable:
 #   - HEALTHYBOT_IMAGE: override the image owner/repo (defaults to this fork).
 #   - IMAGE_TAG:        pin a specific build, e.g. `sha-abc1234`, for rollback.

@@ -1,54 +1,23 @@
-use super::{Context, Error};
+use super::{reply_cooldown_ephemeral, Context, Error};
 use crate::openai::{ChatMessage, ChatMessageRequestContent};
-use crate::{db, recent, safe_allowed_mentions, settings, split_message, user_error, wrapped};
+use crate::{
+    check_cooldown, db, recent, safe_allowed_mentions, split_message, user_error, wrapped,
+};
 use poise::serenity_prelude as serenity;
 
 /// Generate a markov chain message for a user
 #[poise::command(slash_command, prefix_command)]
 pub async fn markov(ctx: Context<'_>, user: Option<serenity::User>) -> Result<(), Error> {
-    // Check cooldown from cache
-    let cooldown_secs = ctx
-        .data()
-        .get_setting_u64(
-            "markov_cooldown_seconds",
-            settings::default_u64("markov_cooldown_seconds", 60),
-        )
-        .await;
-
-    let remaining = {
-        let mut last_inv = ctx.data().last_markov.lock().await;
-        if let Some(prev) = *last_inv {
-            let elapsed = prev.elapsed().as_secs();
-            if elapsed < cooldown_secs {
-                Some(cooldown_secs.saturating_sub(elapsed).max(1))
-            } else {
-                *last_inv = Some(std::time::Instant::now());
-                None
-            }
-        } else {
-            *last_inv = Some(std::time::Instant::now());
-            None
-        }
-    };
-
-    if let Some(rem) = remaining {
-        if matches!(ctx, poise::Context::Application(_)) {
-            let _ = ctx
-                .send(
-                    poise::CreateReply::default()
-                        .content(format!("⏳ Markov is on cooldown. Please wait {}s.", rem))
-                        .ephemeral(true),
-                )
-                .await;
-        }
+    let cooldown_secs = ctx.data().setting_u64("markov_cooldown_seconds").await;
+    if let Some(rem) = check_cooldown(&ctx.data().last_markov, cooldown_secs).await {
+        reply_cooldown_ephemeral(ctx, "Markov", rem).await;
         return Ok(());
     }
 
     let target_id = user
         .map(|u| u.id.to_string())
         .unwrap_or_else(|| ctx.author().id.to_string());
-    let now_ams = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Amsterdam);
-    if let Some(year) = ctx.data().wrapped_recording_year(now_ams).await {
+    if let Some(year) = ctx.data().current_wrapped_recording_year().await {
         let _ = wrapped::db::record_markov_call(
             &ctx.data().db_pool,
             &ctx.author().id.to_string(),
@@ -85,40 +54,9 @@ pub async fn tldr(
         return Err(user_error("❌ You have been restricted from using the AI."));
     }
 
-    // Cooldown check, mirroring the markov / AI throttling pattern.
-    let cooldown_secs = ctx
-        .data()
-        .get_setting_u64(
-            "tldr_cooldown_seconds",
-            settings::default_u64("tldr_cooldown_seconds", 60),
-        )
-        .await;
-    let remaining = {
-        let mut last_inv = ctx.data().last_tldr.lock().await;
-        if let Some(prev) = *last_inv {
-            let elapsed = prev.elapsed().as_secs();
-            if elapsed < cooldown_secs {
-                Some(cooldown_secs.saturating_sub(elapsed).max(1))
-            } else {
-                *last_inv = Some(std::time::Instant::now());
-                None
-            }
-        } else {
-            *last_inv = Some(std::time::Instant::now());
-            None
-        }
-    };
-
-    if let Some(rem) = remaining {
-        if matches!(ctx, poise::Context::Application(_)) {
-            let _ = ctx
-                .send(
-                    poise::CreateReply::default()
-                        .content(format!("⏳ TL;DR is on cooldown. Please wait {}s.", rem))
-                        .ephemeral(true),
-                )
-                .await;
-        }
+    let cooldown_secs = ctx.data().setting_u64("tldr_cooldown_seconds").await;
+    if let Some(rem) = check_cooldown(&ctx.data().last_tldr, cooldown_secs).await {
+        reply_cooldown_ephemeral(ctx, "TL;DR", rem).await;
         return Ok(());
     }
 
@@ -149,13 +87,7 @@ pub async fn tldr(
     let transcript = recent::build_transcript(&entries)
         .ok_or_else(|| user_error("There's nothing recent to summarize here."))?;
 
-    let chat_model = ctx
-        .data()
-        .get_setting_or(
-            "ai_chat_model",
-            settings::default_str("ai_chat_model").unwrap_or("gpt-4o"),
-        )
-        .await;
+    let chat_model = ctx.data().setting_str("ai_chat_model").await;
 
     let request = vec![
         ChatMessage {
@@ -189,8 +121,7 @@ pub async fn tldr(
     if tokens > 0 {
         let _ = db::record_chat_tokens(&ctx.data().db_pool, &author_id_str, tokens).await;
     }
-    let now_ams = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Amsterdam);
-    if let Some(year) = ctx.data().wrapped_recording_year(now_ams).await {
+    if let Some(year) = ctx.data().current_wrapped_recording_year().await {
         let _ =
             wrapped::db::record_tldr_call(&ctx.data().db_pool, &author_id_str, year, tokens).await;
     }

@@ -2,7 +2,10 @@ use healthy_bot::chime;
 use healthy_bot::events;
 use healthy_bot::markov::MarkovRepository;
 use healthy_bot::openai::OpenAIClient;
-use healthy_bot::{commands, create_embed, db, tasks, Data, Error, UserError, BOT_OWNER_ID};
+use healthy_bot::{
+    commands, create_embed, db, now_amsterdam, parse_activity, tasks, Data, Error, UserError,
+    BOT_OWNER_ID,
+};
 use poise::serenity_prelude as serenity;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool};
 use std::collections::HashMap;
@@ -23,9 +26,8 @@ async fn main() {
 
     let mut builder = env_logger::Builder::from_default_env();
     builder.format(|buf, record| {
-        use chrono_tz::Europe::Amsterdam;
         use std::io::Write;
-        let now = chrono::Utc::now().with_timezone(&Amsterdam);
+        let now = now_amsterdam();
 
         let level_color = match record.level() {
             log::Level::Error => "\x1b[31m",
@@ -79,24 +81,14 @@ async fn main() {
     }
 
     // Clean up legacy settings before loading the settings cache
-    if let Ok(r) =
-        sqlx::query("DELETE FROM setting WHERE k LIKE 'food_%' OR k = 'bday_announce_channel'")
-            .execute(&pool)
-            .await
-    {
-        if r.rows_affected() > 0 {
-            log::info!(
-                "Cleaned up {} legacy settings from database.",
-                r.rows_affected()
-            );
+    if let Ok(removed) = db::delete_legacy_settings(&pool).await {
+        if removed > 0 {
+            log::info!("Cleaned up {} legacy settings from database.", removed);
         }
     }
 
     // Load initial settings cache
-    let settings: Vec<db::Setting> = sqlx::query_as::<_, db::Setting>("SELECT k, v FROM setting")
-        .fetch_all(&pool)
-        .await
-        .unwrap_or_default();
+    let settings = db::get_all_settings(&pool).await.unwrap_or_default();
     let mut cache_map = HashMap::new();
     for s in settings {
         cache_map.insert(s.k, s.v);
@@ -117,11 +109,7 @@ async fn main() {
         last_tldr: tokio::sync::Mutex::new(None),
         last_wrapped: tokio::sync::Mutex::new(None),
         last_random_chime: tokio::sync::Mutex::new(None),
-        chime_tally: tokio::sync::Mutex::new(chime::ChimeTally::new(
-            chrono::Utc::now()
-                .with_timezone(&chrono_tz::Europe::Amsterdam)
-                .date_naive(),
-        )),
+        chime_tally: tokio::sync::Mutex::new(chime::ChimeTally::new(now_amsterdam().date_naive())),
         last_tag_channel: tokio::sync::Mutex::new(HashMap::new()),
         settings_cache: settings_cache.clone(),
     };
@@ -272,14 +260,8 @@ async fn main() {
                     };
 
                     if let (Some(t), Some(m)) = (status_type, status_msg) {
-                        let activity = match t.as_str() {
-                            "playing" => serenity::ActivityData::playing(&m),
-                            "watching" => serenity::ActivityData::watching(&m),
-                            "listening" => serenity::ActivityData::listening(&m),
-                            "competing" => serenity::ActivityData::competing(&m),
-                            "custom" => serenity::ActivityData::custom(&m),
-                            _ => serenity::ActivityData::playing(&m),
-                        };
+                        let activity = parse_activity(&t, &m)
+                            .unwrap_or_else(|| serenity::ActivityData::playing(&m));
                         ctx_clone.set_activity(Some(activity));
                         log::info!("Restored bot status: {} {}", t, m);
                     }
@@ -293,7 +275,7 @@ async fn main() {
     let mut client = serenity::ClientBuilder::new(token, serenity::GatewayIntents::all())
         .framework(framework)
         .await
-        .unwrap();
+        .expect("Failed to create Discord client");
 
     let shard_manager = client.shard_manager.clone();
 
@@ -301,8 +283,10 @@ async fn main() {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{signal, SignalKind};
-            let mut sigterm = signal(SignalKind::terminate()).unwrap();
-            let mut sigint = signal(SignalKind::interrupt()).unwrap();
+            let mut sigterm =
+                signal(SignalKind::terminate()).expect("Failed to bind SIGTERM handler");
+            let mut sigint =
+                signal(SignalKind::interrupt()).expect("Failed to bind SIGINT handler");
 
             tokio::select! {
                 _ = sigterm.recv() => log::info!("Received SIGTERM, shutting down..."),
@@ -312,7 +296,9 @@ async fn main() {
 
         #[cfg(not(unix))]
         {
-            tokio::signal::ctrl_c().await.unwrap();
+            tokio::signal::ctrl_c()
+                .await
+                .expect("Failed to listen for Ctrl-C");
             log::info!("Received Ctrl-C, shutting down...");
         }
 

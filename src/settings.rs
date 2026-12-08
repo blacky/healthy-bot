@@ -243,10 +243,20 @@ pub fn default_f64(key: &str, fallback: f64) -> f64 {
         .unwrap_or(fallback)
 }
 
+/// Parse a boolean setting string consistently across cache and DB readers.
+/// Recognizes `"true"` and `"false"` (case-insensitive, trimmed), falling back to `default`.
+pub fn parse_bool(raw: &str, default: bool) -> bool {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" => true,
+        "false" => false,
+        _ => default,
+    }
+}
+
 /// Return the canonical `bool` default for a known setting key.
 pub fn default_bool(key: &str, fallback: bool) -> bool {
     default_str(key)
-        .map(|v| v.eq_ignore_ascii_case("true"))
+        .map(|v| parse_bool(v, fallback))
         .unwrap_or(fallback)
 }
 
@@ -302,7 +312,8 @@ pub fn validate_setting(key: &str, value: &str) -> Result<(), String> {
                 || val_lower.starts_with("o1-")
                 || val_lower.starts_with("o3-")
                 || val_lower.starts_with("claude-")
-                || val_lower == "o1")
+                || val_lower == "o1"
+                || val_lower == "o3")
             {
                 return Err(format!(
                     "Model '{}' is not recognized as a supported model name.",

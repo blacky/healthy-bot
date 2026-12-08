@@ -1,5 +1,64 @@
+//! OpenAI Chat Completions client, request/response types, structured JSON
+//! salvage helpers, and SSRF-safe vision media preparation.
+
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
+
+static IMAGE_URL_REGEX: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)https?://\S+?\.(?:png|jpg|jpeg|webp|gif)(?:\?\S*)?").unwrap()
+});
+
+static SAFE_IMAGE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("Failed to build safe image HTTP client")
+});
+
+/// Whether an OpenAI model name supports vision (image_url) inputs.
+pub fn model_supports_vision(model: &str) -> bool {
+    let model_lower = model.to_lowercase();
+    model_lower.contains("gpt-4o")
+        || model_lower.contains("gpt-5")
+        || model_lower.contains("o1")
+        || model_lower.contains("o3")
+}
+
+/// Deserialize a JSON object returned by an LLM, tolerating optional markdown
+/// code fences or surrounding prose by salvaging the substring between the
+/// first `{` and last `}`.
+pub fn parse_json_object<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Empty JSON response".to_string());
+    }
+
+    let without_fences = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .unwrap_or(trimmed)
+        .trim();
+    let without_fences = without_fences
+        .strip_suffix("```")
+        .unwrap_or(without_fences)
+        .trim();
+
+    serde_json::from_str::<T>(without_fences)
+        .or_else(
+            |_| match (without_fences.find('{'), without_fences.rfind('}')) {
+                (Some(start), Some(end)) if end > start => {
+                    serde_json::from_str::<T>(&without_fences[start..=end])
+                }
+                _ => Err(serde_json::Error::io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "No JSON object found",
+                ))),
+            },
+        )
+        .map_err(|e| format!("Failed to parse JSON object: {}", e))
+}
 
 /// Sanitize a display name for OpenAI's chat `name` field.
 ///
@@ -321,7 +380,6 @@ fn clean_mime_type(raw: Option<&str>) -> &str {
 /// Build chat message request content with vision support, downloading attachments
 /// and base64-encoding images when vision is enabled.
 pub async fn build_message_content(
-    _client: &reqwest::Client,
     text: &str,
     attachments: &[poise::serenity_prelude::Attachment],
     supports_vision: bool,
@@ -402,21 +460,7 @@ pub async fn build_message_content(
 
     // 2. Process image URLs from text (with SSRF protection, no redirects, and size cap)
     if image_count < 2 {
-        static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-        let regex = RE.get_or_init(|| {
-            regex::Regex::new(r"(?i)https?://\S+?\.(?:png|jpg|jpeg|webp|gif)(?:\?\S*)?").unwrap()
-        });
-
-        static SAFE_IMAGE_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-        let safe_client = SAFE_IMAGE_CLIENT.get_or_init(|| {
-            Client::builder()
-                .timeout(std::time::Duration::from_secs(15))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .expect("Failed to build safe image HTTP client")
-        });
-
-        for mat in regex.find_iter(text) {
+        for mat in IMAGE_URL_REGEX.find_iter(text) {
             if image_count >= 2 {
                 break;
             }
@@ -427,7 +471,7 @@ pub async fn build_message_content(
                 continue;
             }
 
-            match safe_client.get(url).send().await {
+            match SAFE_IMAGE_CLIENT.get(url).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     let content_type = resp
                         .headers()

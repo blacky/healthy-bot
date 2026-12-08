@@ -1,5 +1,6 @@
 use super::palette::{resolve_palette, WrappedPalette};
 use super::{format_compact, format_number, WrappedCardInput, MONTH_NAMES_SHORT};
+use crate::truncate_str;
 use base64::Engine as _;
 use resvg::tiny_skia;
 use resvg::usvg;
@@ -591,15 +592,7 @@ fn xml_escape(input: &str) -> String {
 }
 
 fn truncate_chars(input: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = input.chars().collect();
-    if chars.len() <= max_chars {
-        input.to_string()
-    } else {
-        let mut s: String = chars[..max_chars.saturating_sub(1)].iter().collect();
-        s = s.trim_end().to_string();
-        s.push('…');
-        s
-    }
+    truncate_str(input, max_chars).into_owned()
 }
 
 /// Word-wrap `text` into at most `max_lines` lines of roughly `max_chars`

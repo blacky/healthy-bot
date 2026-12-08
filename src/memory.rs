@@ -2,17 +2,13 @@
 //! and formatting durable facts about users. The Discord/OpenAI I/O and
 //! persistence live in the background task, event handler, commands, and `db` module.
 
-use crate::openai::{ChatMessage, ChatMessageRequestContent};
+use crate::openai::{parse_json_object, ChatMessage, ChatMessageRequestContent};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
-/// A single fact the legacy extractor produced, keyed by the participant's Discord ID.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct ExtractedFact {
-    pub user_id: String,
-    pub fact: String,
-}
+static MENTION_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"<@!?(\d+)>").unwrap());
 
 /// An existing stored fact passed into the extractor so it can avoid duplicates
 /// and update or delete superseded facts instead of appending endlessly.
@@ -137,16 +133,15 @@ pub fn is_near_duplicate(candidate: &str, existing: &[String]) -> bool {
 /// `@Charlie (not in roster)` for non-participants). Unknown IDs become
 /// `@someone (not in roster)` so the LLM never sees opaque snowflakes.
 pub fn resolve_mentions(content: &str, mention_map: &HashMap<String, String>) -> String {
-    static MENTION_RE: OnceLock<regex::Regex> = OnceLock::new();
-    let re = MENTION_RE.get_or_init(|| regex::Regex::new(r"<@!?(\d+)>").unwrap());
-    re.replace_all(content, |caps: &regex::Captures| {
-        let id = &caps[1];
-        mention_map
-            .get(id)
-            .cloned()
-            .unwrap_or_else(|| "@someone (not in roster)".to_string())
-    })
-    .into_owned()
+    MENTION_RE
+        .replace_all(content, |caps: &regex::Captures| {
+            let id = &caps[1];
+            mention_map
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| "@someone (not in roster)".to_string())
+        })
+        .into_owned()
 }
 
 /// Format a chronological list of [`TranscriptLine`]s into a readable transcript
@@ -307,25 +302,7 @@ struct RawMemoryOp {
 /// Returns `Err` if the payload is not valid JSON (so the caller can avoid advancing
 /// the scan cursor on truncated or malformed responses).
 pub fn parse_memory_ops(content: &str) -> Result<Vec<MemoryOp>, String> {
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        return Err("Empty extraction response".to_string());
-    }
-
-    let envelope: RawOpsEnvelope = serde_json::from_str(trimmed)
-        .or_else(|_| {
-            // Salvage JSON object wrapped in markdown fences/prose.
-            match (trimmed.find('{'), trimmed.rfind('}')) {
-                (Some(start), Some(end)) if end > start => {
-                    serde_json::from_str::<RawOpsEnvelope>(&trimmed[start..=end])
-                }
-                _ => Err(serde_json::Error::io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "No JSON object found",
-                ))),
-            }
-        })
-        .map_err(|e| format!("Failed to parse memory operations JSON: {}", e))?;
+    let envelope: RawOpsEnvelope = parse_json_object(content)?;
 
     let mut ops = Vec::new();
     for raw in envelope.operations {
@@ -439,22 +416,7 @@ struct RawConsolidationOp {
 
 /// Parse the JSON response from `/memory consolidate`.
 pub fn parse_consolidation_ops(content: &str) -> Result<Vec<ConsolidationOp>, String> {
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        return Err("Empty consolidation response".to_string());
-    }
-
-    let envelope: RawConsolidationEnvelope = serde_json::from_str(trimmed)
-        .or_else(|_| match (trimmed.find('{'), trimmed.rfind('}')) {
-            (Some(start), Some(end)) if end > start => {
-                serde_json::from_str::<RawConsolidationEnvelope>(&trimmed[start..=end])
-            }
-            _ => Err(serde_json::Error::io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "No JSON object found",
-            ))),
-        })
-        .map_err(|e| format!("Failed to parse consolidation JSON: {}", e))?;
+    let envelope: RawConsolidationEnvelope = parse_json_object(content)?;
 
     let mut ops = Vec::new();
     for raw in envelope.operations {
@@ -477,38 +439,6 @@ pub fn parse_consolidation_ops(content: &str) -> Result<Vec<ConsolidationOp>, St
     }
 
     Ok(ops)
-}
-
-/// Parse the legacy extractor's response into facts. Tolerant of models that wrap the
-/// JSON in prose or ``` fences: falls back to the substring between the first
-/// `[` and the last `]`. Entries with an empty id or fact are dropped. Returns
-/// an empty vec on any parse failure (the caller simply stores nothing).
-pub fn parse_extracted_facts(content: &str) -> Vec<ExtractedFact> {
-    let trimmed = content.trim();
-
-    let parsed = serde_json::from_str::<Vec<ExtractedFact>>(trimmed).or_else(|_| {
-        // Salvage a JSON array embedded in surrounding text/fences.
-        match (trimmed.find('['), trimmed.rfind(']')) {
-            (Some(start), Some(end)) if end > start => {
-                serde_json::from_str::<Vec<ExtractedFact>>(&trimmed[start..=end])
-            }
-            _ => Ok(Vec::new()),
-        }
-    });
-
-    parsed
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|mut f| {
-            f.user_id = f.user_id.trim().to_string();
-            f.fact = f.fact.trim().to_string();
-            if f.user_id.is_empty() || f.fact.is_empty() {
-                None
-            } else {
-                Some(f)
-            }
-        })
-        .collect()
 }
 
 /// Build the hardened memory block to append to Mark's system prompt, given each
@@ -559,44 +489,6 @@ pub fn format_memory_context(people: &[(String, Vec<String>)]) -> Option<String>
         })
         .collect();
     format_memory_entries(&entries)
-}
-
-/// Legacy builder for fact-extraction messages (kept for backwards compatibility).
-pub fn build_extraction_messages(
-    participants: &[(String, String)],
-    transcript: &str,
-) -> Vec<ChatMessage> {
-    let roster: String = participants
-        .iter()
-        .map(|(id, name)| format!("- {} ({})", id, name))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let system = format!(
-        "You extract durable, useful facts about people from a chat transcript so \
-         a bot can remember them later. Record only stable facts — preferences, \
-         interests, ongoing situations, life events, relationships, running jokes \
-         — not transient chatter, one-off reactions, or messages' literal wording. \
-         Write each fact as a short third-person statement.\n\n\
-         Participants (use these exact IDs):\n{}\n\n\
-         Respond with ONLY a JSON array of objects like \
-         {{\"user_id\": \"<one of the IDs above>\", \"fact\": \"<short fact>\"}}. \
-         Use only the listed IDs. If there are no durable facts, respond with [].",
-        roster
-    );
-
-    vec![
-        ChatMessage {
-            role: "system".to_string(),
-            name: None,
-            content: ChatMessageRequestContent::Text(system),
-        },
-        ChatMessage {
-            role: "user".to_string(),
-            name: None,
-            content: ChatMessageRequestContent::Text(transcript.to_string()),
-        },
-    ]
 }
 
 /// Given message IDs (ordered newest-first) and an optional cursor of the last

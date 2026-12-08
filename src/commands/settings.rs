@@ -1,6 +1,6 @@
 use super::{is_server_admin, Context, Error};
 use crate::pagination::paginate;
-use crate::{create_embed, db, truncate_str, user_error};
+use crate::{create_embed, db, parse_activity, truncate_str, user_error};
 use poise::serenity_prelude as serenity;
 
 /// View or modify bot settings
@@ -76,10 +76,7 @@ pub async fn settings(
             (_, k) => k,
         };
 
-        let db_settings: Vec<db::Setting> =
-            sqlx::query_as::<_, db::Setting>("SELECT * FROM setting")
-                .fetch_all(pool)
-                .await?;
+        let db_settings = db::get_all_settings(pool).await?;
         let db_map: std::collections::HashMap<String, String> =
             db_settings.into_iter().map(|s| (s.k, s.v)).collect();
 
@@ -182,14 +179,7 @@ pub async fn status(
         }
     };
 
-    let activity = match activity_type.as_str() {
-        "playing" => Some(serenity::ActivityData::playing(&message)),
-        "watching" => Some(serenity::ActivityData::watching(&message)),
-        "listening" => Some(serenity::ActivityData::listening(&message)),
-        "competing" => Some(serenity::ActivityData::competing(&message)),
-        "custom" => Some(serenity::ActivityData::custom(&message)),
-        _ => None,
-    };
+    let activity = parse_activity(&activity_type, &message);
 
     ctx.serenity_context().set_activity(activity);
 
@@ -235,21 +225,7 @@ pub async fn autocomplete_settings_value(ctx: Context<'_>, partial: &str) -> Vec
     let mut key = None;
     if let poise::Context::Application(app_ctx) = ctx {
         for option in &app_ctx.interaction.data.options {
-            if option.name == "set" {
-                if let serenity::all::CommandDataOptionValue::SubCommand(sub_options) =
-                    &option.value
-                {
-                    for sub_opt in sub_options {
-                        if sub_opt.name == "key" {
-                            if let serenity::all::CommandDataOptionValue::String(val) =
-                                &sub_opt.value
-                            {
-                                key = Some(val.clone());
-                            }
-                        }
-                    }
-                }
-            } else if option.name == "key" {
+            if option.name == "key" {
                 if let serenity::all::CommandDataOptionValue::String(val) = &option.value {
                     key = Some(val.clone());
                 }

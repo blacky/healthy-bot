@@ -56,3 +56,19 @@ fn split_message_handles_zero_and_tiny_limits_without_looping() {
     let chunks = split_message("🎉a", 1);
     assert_eq!(chunks, vec!["🎉", "a"]);
 }
+
+#[tokio::test]
+async fn check_cooldown_enforces_window_and_allows_zero() {
+    use healthy_bot::check_cooldown;
+    use tokio::sync::Mutex;
+
+    let slot = Mutex::new(None);
+    // 0s cooldown never blocks.
+    assert_eq!(check_cooldown(&slot, 0).await, None);
+    assert_eq!(check_cooldown(&slot, 0).await, None);
+
+    // First call with 60s cooldown succeeds; immediate second call returns remaining seconds.
+    assert_eq!(check_cooldown(&slot, 60).await, None);
+    let rem = check_cooldown(&slot, 60).await;
+    assert!(rem.is_some_and(|s| (1..=60).contains(&s)));
+}

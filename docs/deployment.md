@@ -25,6 +25,8 @@ Set these in **Settings → Secrets and variables → Actions**:
 | --- | --- |
 | `KOMODO_WEBHOOK_URL` | The stack's `/deploy` listener URL from Komodo (see §2). |
 | `KOMODO_WEBHOOK_SECRET` | Shared secret; must equal the `KOMODO_WEBHOOK_SECRET` configured on the Komodo server. |
+| `CF_ZONE_ID` | Cloudflare zone ID for the Komodo webhook domain (used to briefly pause Bot Fight Mode during webhook delivery). |
+| `CF_API_TOKEN` | Cloudflare API token with Bot Management edit permission on `CF_ZONE_ID`. |
 
 Pushing the image uses the built-in `GITHUB_TOKEN` — no extra registry secret is
 needed. The `deploy` job automatically no-ops if `KOMODO_WEBHOOK_URL` is unset,
@@ -43,14 +45,14 @@ server so it can authenticate the pull.)
 
 ## 2. Komodo setup
 
-1. **Create a Stack** pointing at `compose.prod.yaml` (paste it, or point Komodo
+1. **Create a Stack** pointing at `compose.yaml` (paste it, or point Komodo
    at this repo).
 2. **Environment** — provide the runtime config the stack's `.env` needs:
    - `DISCORD_TOKEN`, `OPENAI_SECRET` (required)
    - `DISCORD_GUILD_ID` (required for the reminder voice-channel task)
    - `IMAGE_TAG` (optional; defaults to `latest`)
    - `HEALTHYBOT_IMAGE` (optional; only if deploying an image under a different
-     owner/repo than the default in `compose.prod.yaml`)
+     owner/repo than the default in `compose.yaml`)
 3. **Enable pull-on-deploy** so a deploy pulls the newest `latest` image.
 4. **Webhook** — on the Stack's config page under *Webhooks*, set the branch to
    `main`, copy the `/deploy` listener URL into `KOMODO_WEBHOOK_URL`, and set the
@@ -73,6 +75,6 @@ and redeploy.
 
 ## Local / manual run
 
-`compose.yaml` still builds from source for local development
-(`docker compose up -d --build`). `compose.prod.yaml` runs the published image
-and is what Komodo uses.
+`compose.dev.yaml` builds from source for local development
+(`docker compose -f compose.dev.yaml up -d --build`). `compose.yaml` runs the
+published GHCR image and is what Komodo uses.

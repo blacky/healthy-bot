@@ -1,81 +1,106 @@
-# Healthy Bot (Rust Rewrite)
+# HealthyBot (Rust Rewrite)
 
-A high-performance Discord bot rewritten in Rust, optimized for speed and memory efficiency.
+A fast, low-memory Discord bot rewritten in Rust with Serenity, Poise, and SQLite (SQLx). Originally rewritten from the Kotlin/Spring/JDA [healthy-bot](https://github.com/buracc/healthy-bot), dropping steady-state RAM from ~1.8 GB (JVM) to **~15 MB**.
 
-## The Rust Rewrite
+## Features
 
-This project is a complete refactor of the original [healthy-bot](https://github.com/buracc/healthy-bot), which was built using Kotlin, Spring Boot, and JDA.
-
-### Why the change?
-The primary goal was to address high resource consumption. By moving to a native Rust implementation and migrating data structures to SQLite, we achieved massive optimizations:
-- **Memory Usage:** Peak memory usage dropped from 1.8GB (JVM) to just **~15MB** (Rust) during steady state.
-- **Startup Time:** Near-instantaneous startup compared to the Spring Boot overhead.
-- **Reliability:** Built-in memory safety and concurrency primitives of Rust ensure a stable long-running process.
-
-## Core Features
-
-- **Reminders:** A flexible reminder system (!remind) to keep track of tasks, events, or anything else.
-- **Markov Chains:** Learns from user messages to generate hilarious (and often nonsensical) text chains (!markov). Now fully database-backed for extreme memory efficiency.
-- **OpenAI Integration:** Context-aware replies using GPT models. It can follow reply chains and respond naturally to mentions.
-- **Random Interjections:** Occasionally joins conversations on its own in the main channel, gated by a relevance check so it only speaks when it would add value. Off by default; enable with `!settings set random_chime_chance <percent>` (e.g. `2`). Tunable via `random_chime_cooldown_seconds` (minimum gap), `random_chime_daily_cap` (0 = unlimited), `random_chime_relevance_check` (`true`/`false`), and an optional dedicated `random_chime_prompt` / `random_chime_model`.
-- **Memory:** Learns durable facts about users from conversation (via a periodic extraction pass) and injects them into replies and interjections so responses feel personal. On by default; users stay in control with `!memory` (view / forget individual facts / opt out). Tunable via `memory_enabled`, `memory_extraction_interval_seconds`, `memory_max_facts_per_user`, and an optional `memory_model`.
-- **Member Management:** Track user activity ("Inthards") and manage authorized users.
-- **Dynamic Settings:** Configure bot behavior (cooldowns, prompts, status) on-the-fly via commands.
+- **Context-Aware AI Chat (Mark):** Mention the bot or reply to its messages for sharp-witted OpenAI replies. Walks reply chains up to 10 hops, supports vision (image attachments and SSRF-safe public image URLs on vision-capable models), splits replies over 2000 chars, and enforces configurable cooldowns and token caps.
+- **Channel TL;DR (`/tldr`):** Summarizes up to the last 100 messages in the current channel into concise bullet points.
+- **Spontaneous Random Chimes:** Occasionally joins ongoing conversations in `main_text_channel` on its own, gated by chance, cooldown, daily cap, and an optional LLM relevance pre-check. Off by default (`random_chime_chance = 0`). See [docs/chime-future-work.md](docs/chime-future-work.md) for the feature backlog.
+- **Per-User Memory (`/memory`, `/remember`):** Periodically extracts and consolidates durable facts about users from chat (and optionally from direct `@Mark` conversations) and injects them into Mark's system prompt. Users can inspect, forget specific items/ranges, or opt out completely; admins can pin manual facts (`/remember`, `!memory insert`) and run AI consolidation (`/memory consolidate`).
+- **Custom Tags (`!t` / `/tag`):** Server-scoped tags with template evaluation (`{user}`, `{nick}`, `{args}`, `{arg:N}`, `{range:min|max}`, `{set:k|v}`, `{get:k}`, `{if:a|=|b|then:x|else:y}`), local media attachment & Discord CDN archiving, aliases, search, pagination, JSON export, and orphaned asset cleanup.
+- **Reminders (`/remind`, `/reminders`):** Schedule one or multiple reminders in `Europe/Amsterdam` time (`DD-MM-YYYY HH:MM <message>`, separated by `;` or newlines), announce expired reminders in `main_text_channel`, and reconcile today's upcoming reminders into voice-channel names under `reminder_category`.
+- **Markov Chains (`/markov`):** Fully SQLite-backed per-user and server-wide Markov chain text generation.
+- **Mark Wrapped (`/wrapped`):** Year-end `900×1600` PNG poster generator using pure-Rust SVG rasterization (`resvg` + bundled OFL fonts), avatar/role-driven dynamic palettes, chronotype hero motifs, and cached AI verdicts. See [docs/wrapped.md](docs/wrapped.md).
+- **Member Activity & AI Governance:** Track inactive members (`/inthards`, `/user sync`, `/user latest_message`), authorize reminder creators (`/user authorize`), monitor token usage (`/usage_leaderboard`), and restrict abusive users from AI features (`/restrict`).
+- **Live Configuration (`/settings`, `/status`):** View and update settings on the fly with validation, autocomplete, secret redaction for prompts, and persistent Discord activity status.
 
 ## Tech Stack
 
-- **[Serenity](https://github.com/serenity-rs/serenity):** Discord API library.
-- **[Poise](https://github.com/serenity-rs/poise):** A powerful framework for Serenity bots.
-- **[SQLx](https://github.com/launchbadge/sqlx):** Async, type-safe SQLite interaction.
-- **[Tokio](https://github.com/tokio-rs/tokio):** The industry-standard async runtime for Rust.
-- **[OpenAI](https://openai.com/):** Powering the AI conversational features.
+- **[Serenity](https://github.com/serenity-rs/serenity) + [Poise](https://github.com/serenity-rs/poise):** Discord gateway, slash/prefix commands, and component interactions.
+- **[SQLx](https://github.com/launchbadge/sqlx) (SQLite):** Async persistence in WAL mode with embedded migrations (`migrations/`).
+- **[Tokio](https://github.com/tokio-rs/tokio):** Async runtime and background loops (reminders, VC sync, memory extraction).
+- **[Reqwest](https://github.com/seanmonstar/reqwest) + OpenAI API:** Chat completions, structured JSON extraction, and vision support.
+- **[resvg](https://github.com/linebender/resvg):** Pure-Rust SVG-to-PNG rendering for Mark Wrapped cards.
 
-## Configuration
+## Configuration (Environment Variables)
 
-The bot is configured via environment variables. You can set these in a .env file or directly in your environment.
+Set these in a `.env` file or your container environment:
 
 | Variable | Description | Default |
 | :--- | :--- | :--- |
-| `DISCORD_TOKEN` | Your Discord Bot Token (Required) | - |
-| `OPENAI_SECRET` | Your OpenAI API Key (Required) | - |
+| `DISCORD_TOKEN` | Discord bot token (**Required**) | — |
+| `OPENAI_SECRET` | OpenAI API key (**Required**) | — |
 | `DB_FILE` | Path to the SQLite database file | `healthybot.db` |
-| `RUST_LOG` | Logging level (info, debug, etc.) | `info` |
-
-## Deployment
-
-The project includes a `Dockerfile` and `compose.yaml` for easy local deployment.
-
-```bash
-docker-compose up -d
-```
-
-Ensure your volumes are mapped correctly for persistence:
-- `/healthybot/db`: Database storage (includes Markov chains).
-- `/healthybot/data`: Legacy Markov model data for migration.
-
-For automated build-and-deploy (push to `main` → GHCR → Komodo redeploy),
-including rollback and the production compose file (`compose.prod.yaml`), see
-[docs/deployment.md](docs/deployment.md).
+| `DISCORD_GUILD_ID` | Guild ID used by the reminder voice-channel updater and memory nickname lookup | — |
+| `RUST_LOG` | Log filter override | `none,healthy_bot=info,poise=warn,serenity=error,sqlx=warn,tracing=error` |
+| `TAG_ASSETS_DIR` | Directory for locally archived tag media files | `/healthybot/data/tag_assets` (if `/healthybot/data` exists) else `data/tag_assets` |
+| `TAG_SEED_FILE` | Optional path to a one-shot SQL seed file for tags (deleted after applying) | Checks `/healthybot/data/{tags_seed,seed}.sql` and `data/{tags_seed,seed}.sql` |
 
 ## Commands
 
-- `!remind <message> <time>`: Create a new reminder.
-- `!markov [@user]`: Generate a markov chain.
-- `!user inthards`: View the top list of inactive users.
-- `!memory`: View or manage what the bot remembers about you (`view`, `forget <number|all>`, `optout`, `optin`).
-- `!settings`: View or modify bot configuration.
-- `!help`: Show this message.
+Most commands work as both slash commands (`/`) and prefix commands (default `!`, configurable via `command_prefix`):
 
-## Bot Exception
+| Command | Description | Access |
+| :--- | :--- | :--- |
+| `/remind [input]` / `!reminders` | List reminders (`today`, `tomorrow`, `week`, `month`, page), create (`DD-MM-YYYY HH:MM msg`), or remove (`remove <id...>`) | Listing/own-remove: Everyone · Create: Authorized / Admin / HoF |
+| `/markov [user]` | Generate a Markov chain sentence for a user (or yourself) | Everyone (+ optional `allowed_bot_id`) |
+| `/tldr [count]` | Summarize the last N messages (default 50, max 100) in the channel | Everyone (unless AI-restricted) |
+| `/tag <subcommand>` / `!t <name\|subcommand>` | Invoke, `random`, `create`/`add`, `edit`, `rename`, `alias`, `delete`, `info`/`raw`/`owner`, `list`, `search`; admin: `export`, `remove_all`, `cleanup`, `seed` | Everyone (edit/delete: author or server admin; bulk: server admin) |
+| `/memory [subcommand]` | `view`, `forget <1, 2\|2-4\|all>`, `optout`, `optin`; admin: `clear`, `consolidate`, `!memory insert` | Everyone (other users & admin ops: Admin) |
+| `/remember <user> <fact>` | Silently pin a manual (protected) fact about a user | Server Admin |
+| `/wrapped [user] [year] [preview] [regenerate]` | Generate a year-end Mark Wrapped PNG card | Everyone (other users / `preview` / `regenerate` / pre-unlock: Admin) |
+| `/inthards [count]` | Show the top N most inactive users | Everyone |
+| `/user <authorize\|sync\|latest_message\|inthards>` | Member management and activity inspection | Admin (except `inthards`) |
+| `/settings [get\|set] [key] [value]` | Inspect or update bot configuration live | View: Everyone (prompts redacted) · Set: Server Admin |
+| `/status <type> <message>` | Set and persist the bot's Discord activity (`playing`, `watching`, `listening`, `competing`, `custom`) | Server Admin |
+| `/usage_leaderboard` | View top OpenAI token consumers (chat + memory) | Server Admin |
+| `/restrict <user> <true\|false>` | Restrict or unrestrict a user from AI chat and `/tldr` | Server Admin |
+| `/help [command]` | Show command help | Everyone |
+| `!register` | Interactively register/unregister Discord slash commands | Server Owner / Bot Owner |
 
-If you want to allow another bot in your server to use `!markov` and have its messages tracked in the database, you can set the `allowed_bot_id` setting:
+### Bot Exception (`allowed_bot_id`)
 
-```bash
+To allow one specific bot to contribute to Markov chains and invoke `!markov`:
+
+```text
 !settings set allowed_bot_id 123456789012345678
 ```
 
-This will allow that specific bot to:
-- Contribute to Markov chain word-pairs.
-- Trigger the `!markov` command.
+All other commands and AI interactions remain disabled for bots.
 
-All other commands and AI interactions remain restricted for all bots.
+## Running & Development
+
+### Local (Cargo)
+
+```bash
+cargo build
+cargo test
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo run
+```
+
+### Docker
+
+- **Local build & run** (`compose.dev.yaml`):
+  ```bash
+  docker compose -f compose.dev.yaml up -d --build
+  ```
+- **Production image** (`compose.yaml` — pulls published GHCR image):
+  ```bash
+  docker compose up -d
+  ```
+
+Persistent volumes:
+- `/healthybot/db` — SQLite database (`DB_FILE=/healthybot/db/healthybot.db`).
+- `/healthybot/data` — Tag media assets (`tag_assets/`) and optional legacy Markov/seed files.
+
+For automated CI/CD (push to `main` → GHCR → Komodo redeploy) and rollback instructions, see [docs/deployment.md](docs/deployment.md).
+
+## Documentation
+
+- [docs/deployment.md](docs/deployment.md) — CI/CD pipeline, GitHub/Komodo setup, and rollback.
+- [docs/wrapped.md](docs/wrapped.md) — Mark Wrapped architecture, preview commands, and metrics checklist for new features.
+- [docs/chime-future-work.md](docs/chime-future-work.md) — Random chime baseline and future enhancement backlog.
+- [CLAUDE.md](CLAUDE.md) — Developer & AI-agent architecture guide.

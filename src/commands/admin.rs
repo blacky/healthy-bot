@@ -29,10 +29,7 @@ pub async fn authorize(
     let pool = &ctx.data().db_pool;
     let target_id = user.id.to_string();
     db::create_user_if_not_exists(pool, &target_id).await?;
-    sqlx::query("UPDATE users SET authorized = NOT authorized WHERE discord_id = ?")
-        .bind(&target_id)
-        .execute(pool)
-        .await?;
+    db::toggle_user_authorized(pool, &target_id).await?;
 
     let target = db::get_user(pool, &target_id)
         .await
@@ -81,10 +78,7 @@ pub async fn sync(ctx: Context<'_>) -> Result<(), Error> {
                 let _ = db::create_user_if_not_exists(pool, &member.user.id.to_string()).await;
                 synced_count += 1;
             } else {
-                let _ = sqlx::query("DELETE FROM users WHERE discord_id = ?")
-                    .bind(member.user.id.to_string())
-                    .execute(pool)
-                    .await;
+                let _ = db::delete_user(pool, &member.user.id.to_string()).await;
             }
         }
 
@@ -153,11 +147,7 @@ pub async fn inthards(
     // Discord embeds allow at most 25 fields.
     let top_x = count.unwrap_or(5).clamp(1, 25);
 
-    let users: Vec<db::User> =
-        sqlx::query_as::<_, db::User>("SELECT * FROM users ORDER BY last_message ASC LIMIT ?")
-            .bind(top_x)
-            .fetch_all(pool)
-            .await?;
+    let users = db::get_inactive_users(pool, top_x).await?;
 
     let mut embed =
         create_embed("Inthards Top List").description(format!("Top {} inactive inters", top_x));
