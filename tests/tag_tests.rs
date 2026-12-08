@@ -423,3 +423,74 @@ async fn test_get_all_asset_filenames() {
     assert_eq!(assets.len(), 1);
     assert!(assets.contains("asset1.png"));
 }
+
+#[test]
+fn test_sanitize_extension_and_safe_asset_path() {
+    use healthy_bot::commands::tags::sanitize_extension;
+    use std::path::Path;
+
+    assert_eq!(sanitize_extension("photo.JPG"), "jpg");
+    assert_eq!(
+        sanitize_extension("https://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=123"),
+        "mp4"
+    );
+    assert_eq!(sanitize_extension("evil.../../etc/passwd"), "png");
+    assert_eq!(sanitize_extension("noext"), "png");
+    assert_eq!(sanitize_extension("file.toolongext"), "png");
+
+    let base = Path::new("/healthybot/data/tag_assets");
+    assert_eq!(
+        db::safe_asset_path(base, "12345.png"),
+        Some(base.join("12345.png"))
+    );
+    assert!(db::safe_asset_path(base, "../secret.db").is_none());
+    assert!(db::safe_asset_path(base, "sub/file.png").is_none());
+    assert!(db::safe_asset_path(base, r"sub\file.png").is_none());
+    assert!(db::safe_asset_path(base, "/etc/passwd").is_none());
+    assert!(db::safe_asset_path(base, "").is_none());
+}
+
+#[tokio::test]
+async fn test_search_tags_escapes_like_wildcards() {
+    let (pool, _temp) = setup_test_db().await;
+    let server_id = "182937695515967488";
+
+    let t1 = Tag {
+        id: "w1".into(),
+        server_id: server_id.into(),
+        name: "100%_real".into(),
+        name_normalized: "100%_real".into(),
+        content: "literal".into(),
+        asset_filename: None,
+        author_id: "1".into(),
+        author_name: "u".into(),
+        created_at: 1,
+        last_used_at: None,
+        uses: 1,
+    };
+    let t2 = Tag {
+        id: "w2".into(),
+        server_id: server_id.into(),
+        name: "1000xreal".into(),
+        name_normalized: "1000xreal".into(),
+        content: "other".into(),
+        asset_filename: None,
+        author_id: "1".into(),
+        author_name: "u".into(),
+        created_at: 2,
+        last_used_at: None,
+        uses: 1,
+    };
+    db::create_tag(&pool, &t1).await.unwrap();
+    db::create_tag(&pool, &t2).await.unwrap();
+
+    // Searching for literal "%" should only match "100%_real", not "1000xreal".
+    let res = db::search_tags(&pool, server_id, "%", None, 10)
+        .await
+        .unwrap();
+    assert_eq!(res.len(), 1);
+    assert_eq!(res[0].name, "100%_real");
+
+    let names = db::search_tag_names(&pool, server_id, "100%", 10).await;
+    assert_eq!(names, vec!["100%_real".to_string()]);
+}

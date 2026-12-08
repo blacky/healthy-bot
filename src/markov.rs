@@ -164,7 +164,7 @@ impl MarkovRepository {
 
         for id in [user_id, bot_id] {
             for (&(w1, w2), &count) in &pair_counts {
-                let _ = sqlx::query(
+                if let Err(e) = sqlx::query(
                     "INSERT INTO markov_model (user_id, word1, word2, count)
                      VALUES (?, ?, ?, ?)
                      ON CONFLICT(user_id, word1, word2) DO UPDATE SET count = count + excluded.count",
@@ -174,7 +174,10 @@ impl MarkovRepository {
                 .bind(w2)
                 .bind(count)
                 .execute(&mut *tx)
-                .await;
+                .await
+                {
+                    log::error!("Failed to insert Markov pair for {}: {}", id, e);
+                }
             }
         }
 
@@ -233,14 +236,14 @@ impl MarkovRepository {
             return None;
         }
 
-        let total: i32 = rows.iter().map(|(_, c)| c).sum();
+        let total: i64 = rows.iter().map(|(_, c)| i64::from(*c)).sum();
         if total <= 0 {
             return None;
         }
 
         let mut random = rand::thread_rng().gen_range(1..=total);
         for (word, count) in rows {
-            random -= count;
+            random -= i64::from(count);
             if random <= 0 {
                 return Some(word);
             }

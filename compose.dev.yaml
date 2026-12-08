@@ -5,6 +5,8 @@ services:
     build: .
     env_file:
       - .env
+    environment:
+      DB_FILE: /healthybot/db/healthybot.db
     volumes:
       - /opt/containers/healthy-bot-dev/data:/healthybot/data
       - /opt/containers/healthy-bot-dev/db:/healthybot/db

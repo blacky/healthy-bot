@@ -10,6 +10,7 @@ pub mod recent;
 pub mod settings;
 pub mod tags;
 pub mod tasks;
+pub mod wrapped;
 
 use crate::markov::MarkovRepository;
 use crate::openai::OpenAIClient;
@@ -19,15 +20,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+pub const BOT_OWNER_ID: u64 = 210531463932674050;
+
 #[derive(Debug)]
 pub struct Data {
     pub db_pool: SqlitePool,
     pub markov_repo: MarkovRepository,
     pub openai_client: OpenAIClient,
-    pub last_markov: tokio::sync::Mutex<std::time::Instant>,
-    pub last_openai: tokio::sync::Mutex<std::time::Instant>,
-    pub last_tldr: tokio::sync::Mutex<std::time::Instant>,
-    pub last_random_chime: tokio::sync::Mutex<std::time::Instant>,
+    pub last_markov: tokio::sync::Mutex<Option<std::time::Instant>>,
+    pub last_openai: tokio::sync::Mutex<Option<std::time::Instant>>,
+    pub last_tldr: tokio::sync::Mutex<Option<std::time::Instant>>,
+    pub last_wrapped: tokio::sync::Mutex<Option<std::time::Instant>>,
+    pub last_random_chime: tokio::sync::Mutex<Option<std::time::Instant>>,
     pub chime_tally: tokio::sync::Mutex<crate::chime::ChimeTally>,
     pub last_tag_channel:
         tokio::sync::Mutex<HashMap<serenity::ChannelId, crate::tags::ChannelCooldownState>>,
@@ -91,6 +95,22 @@ impl Data {
         cache.insert(key.to_string(), value.to_string());
         Ok(())
     }
+
+    /// Return the active Wrapped recording year for `now_ams`, or `None` if the
+    /// current year has reached its `wrapped_unlock_date` cutoff and is frozen.
+    /// Reads only from the in-memory settings cache.
+    pub async fn wrapped_recording_year(
+        &self,
+        now_ams: chrono::DateTime<chrono_tz::Tz>,
+    ) -> Option<i32> {
+        let unlock_date = self
+            .get_setting_or(
+                "wrapped_unlock_date",
+                settings::default_str("wrapped_unlock_date").unwrap_or("12-01"),
+            )
+            .await;
+        wrapped::active_recording_year(now_ams, &unlock_date)
+    }
 }
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -115,12 +135,23 @@ pub fn user_error(msg: impl Into<String>) -> Error {
     Box::new(UserError(msg.into()))
 }
 
-/// Centralized factory for consistent bot embed styling.
+/// Centralized factory for consistent bot embed styling (HealthyBot Yellow).
 pub fn create_embed(title: &str) -> serenity::builder::CreateEmbed {
+    create_embed_with_color(title, 0xFFFF00)
+}
+
+/// Centralized factory for consistent bot embed styling with a custom accent color.
+pub fn create_embed_with_color(title: &str, color: u32) -> serenity::builder::CreateEmbed {
     serenity::builder::CreateEmbed::new()
         .title(title)
-        .color(0xFFFF00) // HealthyBot Yellow
+        .color(color)
         .footer(serenity::builder::CreateEmbedFooter::new("Healthy Bot"))
+}
+
+/// Allowed-mentions policy for bot messages: allows user mentions (`<@id>`),
+/// while blocking `@everyone`, `@here`, and role pings.
+pub fn safe_allowed_mentions() -> serenity::builder::CreateAllowedMentions {
+    serenity::builder::CreateAllowedMentions::new().all_users(true)
 }
 
 /// Truncate `s` to at most `max` characters (Unicode scalar values, which is how
@@ -146,13 +177,25 @@ pub fn truncate_str(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
 /// `limit` is a byte bound. Since a byte count is always >= the character count,
 /// a 2000-byte chunk never exceeds Discord's 2000-character limit.
 pub fn split_message(content: &str, limit: usize) -> Vec<&str> {
+    if content.is_empty() || limit == 0 {
+        return Vec::new();
+    }
     let mut chunks = Vec::new();
     let mut start = 0;
     while start < content.len() {
         let mut end = std::cmp::min(start + limit, content.len());
         // Walk back to the nearest char boundary so we never slice a codepoint.
-        while !content.is_char_boundary(end) {
+        while end > start && !content.is_char_boundary(end) {
             end -= 1;
+        }
+        if end == start {
+            // `limit` is smaller than this character's UTF-8 byte length; advance
+            // by one character to guarantee forward progress.
+            if let Some(ch) = content[start..].chars().next() {
+                end = start + ch.len_utf8();
+            } else {
+                break;
+            }
         }
         chunks.push(&content[start..end]);
         start = end;

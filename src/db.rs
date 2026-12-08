@@ -98,18 +98,37 @@ pub async fn update_last_message(
     Ok(())
 }
 
-#[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
+/// Insert a user if missing and update `last_message` in a single atomic query.
+pub async fn upsert_user_last_message(
+    pool: &SqlitePool,
+    discord_id: &str,
+    time: DateTime<Utc>,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO users (discord_id, authorized, role, last_message) VALUES (?, 0, 'USER', ?) \
+         ON CONFLICT(discord_id) DO UPDATE SET last_message = excluded.last_message",
+    )
+    .bind(discord_id)
+    .bind(time.timestamp_millis())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct UserFact {
     pub id: i64,
     pub discord_id: String,
     pub fact: String,
     pub created_at: i64,
+    pub source: String,
+    pub updated_at: Option<i64>,
 }
 
 /// A user's stored facts, oldest first (creation order).
 pub async fn get_facts(pool: &SqlitePool, discord_id: &str) -> Vec<UserFact> {
     sqlx::query_as::<_, UserFact>(
-        "SELECT id, discord_id, fact, created_at FROM user_fact WHERE discord_id = ? ORDER BY id ASC",
+        "SELECT id, discord_id, fact, created_at, source, updated_at FROM user_fact WHERE discord_id = ? ORDER BY id ASC",
     )
     .bind(discord_id)
     .fetch_all(pool)
@@ -117,7 +136,46 @@ pub async fn get_facts(pool: &SqlitePool, discord_id: &str) -> Vec<UserFact> {
     .unwrap_or_default()
 }
 
-/// Insert a fact, ignoring exact duplicates (enforced by the unique index).
+/// Fetch stored facts for multiple users in a single query, grouped by `discord_id`
+/// in creation order (`id ASC`).
+pub async fn get_facts_for_users(
+    pool: &SqlitePool,
+    discord_ids: &[String],
+) -> std::collections::HashMap<String, Vec<UserFact>> {
+    let mut map: std::collections::HashMap<String, Vec<UserFact>> =
+        std::collections::HashMap::new();
+    if discord_ids.is_empty() {
+        return map;
+    }
+    let placeholders = vec!["?"; discord_ids.len()].join(", ");
+    let sql = format!(
+        "SELECT id, discord_id, fact, created_at, source, updated_at FROM user_fact \
+         WHERE discord_id IN ({}) ORDER BY id ASC",
+        placeholders
+    );
+    let mut q = sqlx::query_as::<_, UserFact>(&sql);
+    for id in discord_ids {
+        q = q.bind(id);
+    }
+    if let Ok(rows) = q.fetch_all(pool).await {
+        for row in rows {
+            map.entry(row.discord_id.clone()).or_default().push(row);
+        }
+    }
+    map
+}
+
+/// List all distinct `discord_id`s that currently have at least one stored fact.
+pub async fn get_users_with_facts(pool: &SqlitePool) -> sqlx::Result<Vec<String>> {
+    let rows = sqlx::query_as::<_, (String,)>(
+        "SELECT DISTINCT discord_id FROM user_fact ORDER BY discord_id ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
+/// Insert an auto-extracted fact, ignoring exact duplicates (enforced by the unique index).
 /// Returns true if a new fact was inserted, false if it already existed.
 pub async fn add_fact(
     pool: &SqlitePool,
@@ -125,14 +183,53 @@ pub async fn add_fact(
     fact: &str,
     created_at: i64,
 ) -> sqlx::Result<bool> {
+    add_fact_with_source(pool, discord_id, fact, created_at, "auto").await
+}
+
+/// Insert a fact with an explicit source (`"auto"` or `"manual"`), ignoring exact duplicates.
+/// Returns true if a new fact was inserted, false if it already existed.
+pub async fn add_fact_with_source(
+    pool: &SqlitePool,
+    discord_id: &str,
+    fact: &str,
+    created_at: i64,
+    source: &str,
+) -> sqlx::Result<bool> {
     let res = sqlx::query(
-        "INSERT OR IGNORE INTO user_fact (discord_id, fact, created_at) VALUES (?, ?, ?)",
+        "INSERT OR IGNORE INTO user_fact (discord_id, fact, created_at, source) VALUES (?, ?, ?, ?)",
     )
     .bind(discord_id)
     .bind(fact)
     .bind(created_at)
+    .bind(source)
     .execute(pool)
     .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Update an existing fact's text and `updated_at` timestamp.
+/// When `allow_manual` is false, rows with `source = 'manual'` are protected and will not be modified.
+/// Uses `UPDATE OR IGNORE` so colliding with an existing identical fact returns `Ok(false)` instead of an error.
+pub async fn update_fact(
+    pool: &SqlitePool,
+    discord_id: &str,
+    fact_id: i64,
+    new_fact: &str,
+    updated_at: i64,
+    allow_manual: bool,
+) -> sqlx::Result<bool> {
+    let sql = if allow_manual {
+        "UPDATE OR IGNORE user_fact SET fact = ?, updated_at = ? WHERE id = ? AND discord_id = ?"
+    } else {
+        "UPDATE OR IGNORE user_fact SET fact = ?, updated_at = ? WHERE id = ? AND discord_id = ? AND source = 'auto'"
+    };
+    let res = sqlx::query(sql)
+        .bind(new_fact)
+        .bind(updated_at)
+        .bind(fact_id)
+        .bind(discord_id)
+        .execute(pool)
+        .await?;
     Ok(res.rows_affected() > 0)
 }
 
@@ -140,6 +237,17 @@ pub async fn add_fact(
 /// (the ownership check means another user's id can never delete it).
 pub async fn delete_fact(pool: &SqlitePool, discord_id: &str, fact_id: i64) -> bool {
     sqlx::query("DELETE FROM user_fact WHERE id = ? AND discord_id = ?")
+        .bind(fact_id)
+        .bind(discord_id)
+        .execute(pool)
+        .await
+        .map(|r| r.rows_affected() > 0)
+        .unwrap_or(false)
+}
+
+/// Delete a single auto-extracted fact owned by `discord_id`. Manual facts are protected.
+pub async fn delete_auto_fact(pool: &SqlitePool, discord_id: &str, fact_id: i64) -> bool {
+    sqlx::query("DELETE FROM user_fact WHERE id = ? AND discord_id = ? AND source = 'auto'")
         .bind(fact_id)
         .bind(discord_id)
         .execute(pool)
@@ -182,11 +290,13 @@ pub async fn clear_facts(pool: &SqlitePool, discord_id: &str) -> sqlx::Result<u6
     Ok(r.rows_affected())
 }
 
-/// Keep only the `max` newest facts for a user, deleting any older overflow.
+/// Keep only the `max` newest auto-extracted facts for a user, deleting any older overflow.
+/// Manual facts (`source = 'manual'`) are never pruned automatically.
 pub async fn prune_facts(pool: &SqlitePool, discord_id: &str, max: u32) -> sqlx::Result<()> {
     sqlx::query(
-        "DELETE FROM user_fact WHERE discord_id = ? AND id NOT IN \
-         (SELECT id FROM user_fact WHERE discord_id = ? ORDER BY id DESC LIMIT ?)",
+        "DELETE FROM user_fact WHERE discord_id = ? AND source = 'auto' AND id NOT IN \
+         (SELECT id FROM user_fact WHERE discord_id = ? AND source = 'auto' \
+          ORDER BY COALESCE(updated_at, created_at) DESC, id DESC LIMIT ?)",
     )
     .bind(discord_id)
     .bind(discord_id)
@@ -318,15 +428,29 @@ pub async fn get_tag(pool: &SqlitePool, server_id: &str, name: &str) -> Option<T
     .flatten()
 }
 
+fn escape_like_pattern(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        match c {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 pub async fn search_tag_names(
     pool: &SqlitePool,
     server_id: &str,
     query: &str,
     limit: u32,
 ) -> Vec<String> {
-    let query_norm = format!("{}%", query.trim().to_lowercase());
+    let query_norm = format!("{}%", escape_like_pattern(&query.trim().to_lowercase()));
     sqlx::query_as::<_, (String,)>(
-        "SELECT name FROM tags WHERE server_id = ? AND name_normalized LIKE ? ORDER BY uses DESC LIMIT ?",
+        "SELECT name FROM tags WHERE server_id = ? AND name_normalized LIKE ? ESCAPE '\\' ORDER BY uses DESC LIMIT ?",
     )
     .bind(server_id)
     .bind(query_norm)
@@ -481,14 +605,14 @@ pub async fn search_tags(
     author_id: Option<&str>,
     limit: u32,
 ) -> sqlx::Result<Vec<Tag>> {
-    let pattern = format!("%{}%", query.trim().to_lowercase());
+    let pattern = format!("%{}%", escape_like_pattern(&query.trim().to_lowercase()));
     let sql = if author_id.is_some() {
         "SELECT id, server_id, name, name_normalized, content, asset_filename, author_id, author_name, created_at, last_used_at, uses \
-         FROM tags WHERE server_id = ? AND author_id = ? AND name_normalized LIKE ? \
+         FROM tags WHERE server_id = ? AND author_id = ? AND name_normalized LIKE ? ESCAPE '\\' \
          ORDER BY uses DESC, name_normalized ASC LIMIT ?"
     } else {
         "SELECT id, server_id, name, name_normalized, content, asset_filename, author_id, author_name, created_at, last_used_at, uses \
-         FROM tags WHERE server_id = ? AND name_normalized LIKE ? \
+         FROM tags WHERE server_id = ? AND name_normalized LIKE ? ESCAPE '\\' \
          ORDER BY uses DESC, name_normalized ASC LIMIT ?"
     };
     let mut q = sqlx::query_as::<_, Tag>(sql).bind(server_id);
@@ -496,6 +620,19 @@ pub async fn search_tags(
         q = q.bind(aid);
     }
     q.bind(&pattern).bind(limit as i64).fetch_all(pool).await
+}
+
+/// Safely resolve `filename` inside `assets_dir`, rejecting any path traversal
+/// (`..`, slashes, absolute paths, or drive prefixes).
+pub fn safe_asset_path(assets_dir: &std::path::Path, filename: &str) -> Option<std::path::PathBuf> {
+    if filename.is_empty() || filename.contains('/') || filename.contains('\\') {
+        return None;
+    }
+    let mut components = std::path::Path::new(filename).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(name)), None) => Some(assets_dir.join(name)),
+        _ => None,
+    }
 }
 
 pub async fn is_asset_used_elsewhere(
@@ -520,11 +657,15 @@ pub async fn delete_tag_asset_if_unused(
     excluded_tag_id: &str,
     assets_dir: &std::path::Path,
 ) {
+    let Some(path) = safe_asset_path(assets_dir, filename) else {
+        log::warn!("Refusing to delete unsafe asset filename: {:?}", filename);
+        return;
+    };
     if !is_asset_used_elsewhere(pool, filename, excluded_tag_id)
         .await
         .unwrap_or(true)
     {
-        let _ = tokio::fs::remove_file(assets_dir.join(filename)).await;
+        let _ = tokio::fs::remove_file(path).await;
     }
 }
 

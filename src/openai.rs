@@ -86,6 +86,8 @@ pub struct ChatRequest {
     pub messages: Vec<ChatMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_completion_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -123,27 +125,19 @@ impl ChatMessageContent {
     }
 }
 
-#[derive(Debug, Serialize)]
-pub struct ImageRequest {
-    pub prompt: String,
-    pub user: String,
-    pub size: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ImageResponse {
-    pub data: Vec<ImageUrl>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ImageUrl {
-    pub url: String,
-}
-
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OpenAIClient {
     pub client: Client,
     pub api_key: String,
+}
+
+impl std::fmt::Debug for OpenAIClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAIClient")
+            .field("client", &self.client)
+            .field("api_key", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl OpenAIClient {
@@ -175,6 +169,17 @@ impl OpenAIClient {
         messages: Vec<ChatMessage>,
         max_tokens: Option<u32>,
     ) -> Result<ChatResponse, crate::Error> {
+        self.create_chat_structured(model, messages, max_tokens, None)
+            .await
+    }
+
+    pub async fn create_chat_structured(
+        &self,
+        model: &str,
+        messages: Vec<ChatMessage>,
+        max_tokens: Option<u32>,
+        response_format: Option<serde_json::Value>,
+    ) -> Result<ChatResponse, crate::Error> {
         let response = self
             .client
             .post("https://api.openai.com/v1/chat/completions")
@@ -183,26 +188,7 @@ impl OpenAIClient {
                 model: model.to_string(),
                 messages,
                 max_completion_tokens: max_tokens,
-            })
-            .send()
-            .await?;
-
-        parse_response(response).await
-    }
-
-    pub async fn create_image(
-        &self,
-        prompt: &str,
-        user: &str,
-    ) -> Result<ImageResponse, crate::Error> {
-        let response = self
-            .client
-            .post("https://api.openai.com/v1/images/generations")
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .json(&ImageRequest {
-                prompt: prompt.to_string(),
-                user: user.to_string(),
-                size: "1024x1024".to_string(),
+                response_format,
             })
             .send()
             .await?;
@@ -230,10 +216,112 @@ async fn parse_response<T: serde::de::DeserializeOwned>(
         .map_err(|e| format!("Failed to parse OpenAI response ({}): {}", e, body.trim()).into())
 }
 
+/// Maximum size (10 MiB) accepted for vision image attachments and URLs.
+pub const MAX_VISION_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+/// Returns `true` only if `ip` is a globally routable public IP address.
+/// Rejects loopback, private LAN/Docker ranges, link-local / cloud metadata,
+/// CGNAT, multicast, broadcast, unspecified, and IPv4-mapped non-public addresses.
+pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            let is_this_net = octets[0] == 0;
+            let is_benchmark = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+            let is_reserved = octets[0] >= 240;
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || is_cgnat
+                || is_this_net
+                || is_benchmark
+                || is_reserved)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local)
+        }
+    }
+}
+
+/// Validate that `url_str` is an `http`/`https` URL whose DNS resolution yields
+/// only globally routable public IP addresses (SSRF protection).
+pub async fn is_safe_public_url(url_str: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url_str) else {
+        return false;
+    };
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let host_port = format!("{}:{}", host, port);
+
+    let addrs = tokio::task::spawn_blocking(move || {
+        use std::net::ToSocketAddrs;
+        host_port
+            .to_socket_addrs()
+            .ok()
+            .map(|it| it.collect::<Vec<_>>())
+    })
+    .await
+    .ok()
+    .flatten();
+
+    match addrs {
+        Some(list) if !list.is_empty() => list.iter().all(|a| is_public_ip(a.ip())),
+        _ => false,
+    }
+}
+
+/// Read an HTTP response body up to `max_bytes`, aborting early if the body
+/// exceeds the limit (prevents OOM crashes from oversized remote files).
+pub async fn read_bounded_bytes(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    if let Some(len) = response.content_length() {
+        if len as usize > max_bytes {
+            return None;
+        }
+    }
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Some(buf)
+}
+
+fn clean_mime_type(raw: Option<&str>) -> &str {
+    raw.and_then(|ct| ct.split(';').next())
+        .map(str::trim)
+        .filter(|ct| ct.starts_with("image/"))
+        .unwrap_or("image/jpeg")
+}
+
 /// Build chat message request content with vision support, downloading attachments
 /// and base64-encoding images when vision is enabled.
 pub async fn build_message_content(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     text: &str,
     attachments: &[poise::serenity_prelude::Attachment],
     supports_vision: bool,
@@ -257,6 +345,15 @@ pub async fn build_message_content(
             break;
         }
 
+        if attachment.size as usize > MAX_VISION_IMAGE_BYTES {
+            log::warn!(
+                "Skipping oversized attachment {} ({} bytes)",
+                attachment.filename,
+                attachment.size
+            );
+            continue;
+        }
+
         let is_image = attachment
             .content_type
             .as_deref()
@@ -272,10 +369,10 @@ pub async fn build_message_content(
 
         if is_image {
             match attachment.download().await {
-                Ok(bytes) => {
+                Ok(bytes) if bytes.len() <= MAX_VISION_IMAGE_BYTES => {
                     use base64::{engine::general_purpose, Engine as _};
                     let base64_data = general_purpose::STANDARD.encode(&bytes);
-                    let mime_type = attachment.content_type.as_deref().unwrap_or("image/jpeg");
+                    let mime_type = clean_mime_type(attachment.content_type.as_deref());
                     let data_url = format!("data:{};base64,{}", mime_type, base64_data);
                     parts.push(ContentPart::ImageUrl {
                         image_url: ImageUrlTarget {
@@ -284,6 +381,13 @@ pub async fn build_message_content(
                         },
                     });
                     image_count += 1;
+                }
+                Ok(bytes) => {
+                    log::warn!(
+                        "Skipping oversized downloaded attachment {} ({} bytes)",
+                        attachment.filename,
+                        bytes.len()
+                    );
                 }
                 Err(e) => {
                     log::error!(
@@ -296,11 +400,20 @@ pub async fn build_message_content(
         }
     }
 
-    // 2. Process image URLs from text
+    // 2. Process image URLs from text (with SSRF protection, no redirects, and size cap)
     if image_count < 2 {
         static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
         let regex = RE.get_or_init(|| {
             regex::Regex::new(r"(?i)https?://\S+?\.(?:png|jpg|jpeg|webp|gif)(?:\?\S*)?").unwrap()
+        });
+
+        static SAFE_IMAGE_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        let safe_client = SAFE_IMAGE_CLIENT.get_or_init(|| {
+            Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("Failed to build safe image HTTP client")
         });
 
         for mat in regex.find_iter(text) {
@@ -309,8 +422,13 @@ pub async fn build_message_content(
             }
 
             let url = mat.as_str();
-            match client.get(url).send().await {
-                Ok(resp) => {
+            if !is_safe_public_url(url).await {
+                log::warn!("Blocked unsafe or non-public image URL: {}", url);
+                continue;
+            }
+
+            match safe_client.get(url).send().await {
+                Ok(resp) if resp.status().is_success() => {
                     let content_type = resp
                         .headers()
                         .get(reqwest::header::CONTENT_TYPE)
@@ -323,27 +441,25 @@ pub async fn build_message_content(
                         .unwrap_or(false);
 
                     if is_image {
-                        match resp.bytes().await {
-                            Ok(bytes) => {
-                                use base64::{engine::general_purpose, Engine as _};
-                                let base64_data = general_purpose::STANDARD.encode(&bytes);
-                                let mime_type =
-                                    content_type.unwrap_or_else(|| "image/jpeg".to_string());
-                                let data_url = format!("data:{};base64,{}", mime_type, base64_data);
-                                parts.push(ContentPart::ImageUrl {
-                                    image_url: ImageUrlTarget {
-                                        url: data_url,
-                                        detail: Some("low".to_string()),
-                                    },
-                                });
-                                image_count += 1;
-                            }
-                            Err(e) => {
-                                log::error!("Failed to read bytes from image URL {}: {:?}", url, e);
-                            }
+                        if let Some(bytes) = read_bounded_bytes(resp, MAX_VISION_IMAGE_BYTES).await
+                        {
+                            use base64::{engine::general_purpose, Engine as _};
+                            let base64_data = general_purpose::STANDARD.encode(&bytes);
+                            let mime_type = clean_mime_type(content_type.as_deref());
+                            let data_url = format!("data:{};base64,{}", mime_type, base64_data);
+                            parts.push(ContentPart::ImageUrl {
+                                image_url: ImageUrlTarget {
+                                    url: data_url,
+                                    detail: Some("low".to_string()),
+                                },
+                            });
+                            image_count += 1;
+                        } else {
+                            log::warn!("Image URL exceeded size limit or failed to read: {}", url);
                         }
                     }
                 }
+                Ok(_) => {}
                 Err(e) => {
                     log::error!("Failed to fetch image URL {}: {:?}", url, e);
                 }

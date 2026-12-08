@@ -22,7 +22,13 @@ pub async fn reply_facts(ctx: Context<'_>, discord_id: &str, self_view: bool) ->
         let body = facts
             .iter()
             .enumerate()
-            .map(|(i, f)| format!("{}. {}", i + 1, f.fact))
+            .map(|(i, f)| {
+                if !self_view && f.source == "manual" {
+                    format!("{}. {} 📌", i + 1, f.fact)
+                } else {
+                    format!("{}. {}", i + 1, f.fact)
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n");
         embed = embed.description(truncate_str(&body, 4000).into_owned());
@@ -49,7 +55,7 @@ pub async fn reply_facts(ctx: Context<'_>, discord_id: &str, self_view: bool) ->
         "memory_optout",
         "memory_optin",
         "memory_insert",
-        "memory_add"
+        "memory_consolidate"
     )
 )]
 pub async fn memory(ctx: Context<'_>) -> Result<(), Error> {
@@ -151,7 +157,7 @@ pub async fn execute_forget(
 
     ctx.send(
         poise::CreateReply::default()
-            .content(msg)
+            .content(truncate_str(&msg, 2000).into_owned())
             .ephemeral(true)
             .allowed_mentions(serenity::builder::CreateAllowedMentions::new().empty_users()),
     )
@@ -316,15 +322,28 @@ async fn handle_memory_insert(
         return Err(user_error("Fact must be under 1000 characters."));
     }
 
+    let existing_texts: Vec<String> = db::get_facts(pool, user_id)
+        .await
+        .into_iter()
+        .map(|f| f.fact)
+        .collect();
+    if memory::is_near_duplicate(fact_trimmed, &existing_texts) {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(format!(
+                    "That fact (or a very similar one) is already remembered for {}.",
+                    user_name
+                ))
+                .ephemeral(true)
+                .allowed_mentions(serenity::builder::CreateAllowedMentions::new().empty_users()),
+        )
+        .await?;
+        return Ok(());
+    }
+
     let now_ms = chrono::Utc::now().timestamp_millis();
     db::create_user_if_not_exists(pool, user_id).await?;
-    let inserted = db::add_fact(pool, user_id, fact_trimmed, now_ms).await?;
-
-    let max_facts = ctx
-        .data()
-        .get_setting_u32("memory_max_facts_per_user", 20)
-        .await;
-    let _ = db::prune_facts(pool, user_id, max_facts).await;
+    let inserted = db::add_fact_with_source(pool, user_id, fact_trimmed, now_ms, "manual").await?;
 
     let content = if inserted {
         format!("Remembered for {}: \"{}\"", user_name, fact_trimmed)
@@ -344,7 +363,7 @@ async fn handle_memory_insert(
 }
 
 /// Insert a fact for a user without notifying them (admin only)
-#[poise::command(prefix_command, hide_in_help, rename = "insert")]
+#[poise::command(prefix_command, hide_in_help, rename = "insert", aliases("add"))]
 pub async fn memory_insert(
     ctx: Context<'_>,
     #[description = "The user (name, nickname, mention, or ID)"] target: String,
@@ -352,25 +371,9 @@ pub async fn memory_insert(
     #[description = "The fact to remember about the user"]
     fact: String,
 ) -> Result<(), Error> {
-    let (uid, name) = resolve_user(ctx, &target).await?;
-    let is_bot = ctx
-        .http()
-        .get_user(serenity::UserId::new(uid.parse().unwrap_or(0)))
-        .await
-        .map(|u| u.bot)
-        .unwrap_or(false);
-    handle_memory_insert(ctx, &uid, &name, is_bot, &fact).await
-}
-
-/// Add a fact for a user without notifying them (admin only)
-#[poise::command(prefix_command, hide_in_help, rename = "add")]
-pub async fn memory_add(
-    ctx: Context<'_>,
-    #[description = "The user (name, nickname, mention, or ID)"] target: String,
-    #[rest]
-    #[description = "The fact to remember about the user"]
-    fact: String,
-) -> Result<(), Error> {
+    if !is_user_admin(ctx).await {
+        return Err(user_error("Unauthorized"));
+    }
     let (uid, name) = resolve_user(ctx, &target).await?;
     let is_bot = ctx
         .http()
@@ -396,4 +399,191 @@ pub async fn remember_cmd(
     fact: String,
 ) -> Result<(), Error> {
     handle_memory_insert(ctx, &user.id.to_string(), &user.name, user.bot, &fact).await
+}
+
+/// Deduplicate and consolidate stored auto-extracted facts using AI (admin only)
+#[poise::command(
+    slash_command,
+    prefix_command,
+    rename = "consolidate",
+    aliases("dedup")
+)]
+pub async fn memory_consolidate(
+    ctx: Context<'_>,
+    #[description = "User to consolidate (leave empty to consolidate all users)"] user: Option<
+        serenity::User,
+    >,
+) -> Result<(), Error> {
+    if !is_user_admin(ctx).await {
+        return Err(user_error(
+            "You are not authorized to consolidate memories.",
+        ));
+    }
+
+    ctx.defer_ephemeral().await?;
+
+    let pool = &ctx.data().db_pool;
+    let target_ids: Vec<(String, String)> = match user {
+        Some(u) => vec![(u.id.to_string(), u.name)],
+        None => {
+            let ids = db::get_users_with_facts(pool).await?;
+            ids.into_iter()
+                .map(|id| {
+                    let label = format!("User {}", id);
+                    (id, label)
+                })
+                .collect()
+        }
+    };
+
+    if target_ids.is_empty() {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("No stored facts found to consolidate.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let model = match ctx
+        .data()
+        .get_setting("memory_model")
+        .await
+        .filter(|v| !v.trim().is_empty())
+    {
+        Some(m) => m,
+        None => {
+            ctx.data()
+                .get_setting_or(
+                    "ai_chat_model",
+                    crate::settings::default_str("ai_chat_model").unwrap_or("gpt-4o"),
+                )
+                .await
+        }
+    };
+    let max_tokens = ctx
+        .data()
+        .get_setting_u32(
+            "memory_max_tokens",
+            crate::settings::default_u32("memory_max_tokens", 1000),
+        )
+        .await;
+
+    let mut users_processed: usize = 0;
+    let mut total_updated: usize = 0;
+    let mut total_deleted: usize = 0;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    for (uid, label) in target_ids {
+        let facts = db::get_facts(pool, &uid).await;
+        let manual_facts: Vec<String> = facts
+            .iter()
+            .filter(|f| f.source == "manual")
+            .map(|f| f.fact.clone())
+            .collect();
+        let auto_facts: Vec<db::UserFact> =
+            facts.into_iter().filter(|f| f.source == "auto").collect();
+
+        if auto_facts.is_empty() || (auto_facts.len() == 1 && manual_facts.is_empty()) {
+            continue;
+        }
+
+        users_processed += 1;
+
+        // Pass 1: deterministic local near-duplicate removal before hitting the LLM.
+        let mut kept_texts: Vec<String> = manual_facts.clone();
+        let mut surviving_auto: Vec<(i64, String)> = Vec::new();
+        for f in auto_facts {
+            if memory::is_near_duplicate(&f.fact, &kept_texts) {
+                if db::delete_auto_fact(pool, &uid, f.id).await {
+                    total_deleted += 1;
+                }
+            } else {
+                kept_texts.push(f.fact.clone());
+                surviving_auto.push((f.id, f.fact));
+            }
+        }
+
+        if surviving_auto.is_empty() || (surviving_auto.len() == 1 && manual_facts.is_empty()) {
+            continue;
+        }
+
+        // Pass 2: LLM semantic deduplication & cleanup.
+        let prompt = memory::build_consolidation_messages(&label, &surviving_auto, &manual_facts);
+        let response = match ctx
+            .data()
+            .openai_client
+            .create_chat_structured(
+                &model,
+                prompt,
+                Some(max_tokens),
+                Some(memory::json_object_response_format()),
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                log::warn!("Consolidation OpenAI call failed for {}: {:?}", uid, e);
+                continue;
+            }
+        };
+
+        if let Some(usage) = &response.usage {
+            let now_ams = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Amsterdam);
+            let _ = db::record_memory_tokens(pool, &uid, usage.total_tokens).await;
+            if let Some(year) = ctx.data().wrapped_recording_year(now_ams).await {
+                let _ = crate::wrapped::db::record_memory_tokens_yearly(
+                    pool,
+                    &uid,
+                    year,
+                    usage.total_tokens,
+                )
+                .await;
+            }
+        }
+
+        let Some(choice) = response.choices.first() else {
+            continue;
+        };
+
+        let ops = match memory::parse_consolidation_ops(choice.message.content_text()) {
+            Ok(ops) => ops,
+            Err(e) => {
+                log::warn!("Consolidation parse failed for {}: {}", uid, e);
+                continue;
+            }
+        };
+
+        for op in ops {
+            match op {
+                memory::ConsolidationOp::Update { fact_id, fact } => {
+                    if matches!(
+                        db::update_fact(pool, &uid, fact_id, &fact, now_ms, false).await,
+                        Ok(true)
+                    ) {
+                        total_updated += 1;
+                    }
+                }
+                memory::ConsolidationOp::Delete { fact_id } => {
+                    if db::delete_auto_fact(pool, &uid, fact_id).await {
+                        total_deleted += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    ctx.send(
+        poise::CreateReply::default()
+            .content(format!(
+                "Consolidated memories across {} user(s): {} updated, {} removed.",
+                users_processed, total_updated, total_deleted
+            ))
+            .ephemeral(true)
+            .allowed_mentions(serenity::builder::CreateAllowedMentions::new().empty_users()),
+    )
+    .await?;
+
+    Ok(())
 }

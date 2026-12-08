@@ -1,12 +1,30 @@
 use super::{guild_id_or_default, is_server_admin, resolve_user, Context, Error};
 use crate::pagination::{paginate, paginate_async};
-use crate::{db, split_message, tags, truncate_str, user_error};
+use crate::{
+    create_embed_with_color, db, safe_allowed_mentions, settings, split_message, tags,
+    truncate_str, user_error, wrapped,
+};
 use chrono::Utc;
 use chrono_tz::Europe::Amsterdam;
 use poise::futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
-use serenity::builder::{CreateEmbed, CreateEmbedFooter};
 use std::sync::LazyLock;
+
+/// Maximum size (25 MiB) accepted for tag media attachments and CDN downloads.
+pub const MAX_TAG_ASSET_BYTES: usize = 25 * 1024 * 1024;
+
+/// Extract a safe, lowercase ASCII-alphanumeric file extension (1..=5 chars)
+/// from a filename or URL, falling back to `"png"` if invalid or missing.
+pub fn sanitize_extension(name_or_url: &str) -> String {
+    let without_query = name_or_url.split('?').next().unwrap_or(name_or_url);
+    let basename = without_query.rsplit(['/', '\\']).next().unwrap_or("");
+    if let Some((_, ext)) = basename.rsplit_once('.') {
+        if !ext.is_empty() && ext.len() <= 5 && ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return ext.to_ascii_lowercase();
+        }
+    }
+    "png".to_string()
+}
 
 static ATTACH_REGEX: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
@@ -45,9 +63,26 @@ pub fn validate_tag_name(name: &str) -> Result<(), Error> {
 }
 
 async fn save_attachment(attachment: &serenity::all::Attachment, filename: &str) -> Option<String> {
-    let target_path = get_tag_assets_dir().join(filename);
+    if attachment.size as usize > MAX_TAG_ASSET_BYTES {
+        log::warn!(
+            "Skipping oversized tag attachment {} ({} bytes)",
+            attachment.filename,
+            attachment.size
+        );
+        return None;
+    }
+    let assets_dir = get_tag_assets_dir();
+    let target_path = db::safe_asset_path(&assets_dir, filename)?;
     if let Ok(bytes) = attachment.download().await {
-        tokio::fs::create_dir_all(get_tag_assets_dir()).await.ok();
+        if bytes.len() > MAX_TAG_ASSET_BYTES {
+            log::warn!(
+                "Skipping oversized downloaded tag attachment {} ({} bytes)",
+                attachment.filename,
+                bytes.len()
+            );
+            return None;
+        }
+        tokio::fs::create_dir_all(&assets_dir).await.ok()?;
         if tokio::fs::write(&target_path, &bytes).await.is_ok() {
             return Some(filename.to_string());
         }
@@ -58,7 +93,7 @@ async fn save_attachment(attachment: &serenity::all::Attachment, filename: &str)
 async fn download_discord_cdn_url(
     client: &reqwest::Client,
     url: &str,
-    tag_id: &str,
+    file_stem: &str,
 ) -> Option<String> {
     let resp = client
         .get(url)
@@ -74,26 +109,14 @@ async fn download_discord_cdn_url(
         return None;
     }
 
-    let bytes = resp.bytes().await.ok()?;
+    let bytes = crate::openai::read_bounded_bytes(resp, MAX_TAG_ASSET_BYTES).await?;
 
-    let path_part = url.split('?').next().unwrap_or(url);
-    let ext = path_part
-        .split('.')
-        .next_back()
-        .unwrap_or("png")
-        .split('/')
-        .next()
-        .unwrap_or("png");
-    let ext = if ext.len() > 5 || ext.is_empty() {
-        "png"
-    } else {
-        ext
-    };
+    let ext = sanitize_extension(url);
+    let filename = format!("{}.{}", file_stem, ext);
+    let assets_dir = get_tag_assets_dir();
+    let target_path = db::safe_asset_path(&assets_dir, &filename)?;
 
-    let filename = format!("{}.{}", tag_id, ext);
-    let target_path = get_tag_assets_dir().join(&filename);
-
-    tokio::fs::create_dir_all(get_tag_assets_dir()).await.ok()?;
+    tokio::fs::create_dir_all(&assets_dir).await.ok()?;
     tokio::fs::write(&target_path, &bytes).await.ok()?;
 
     Some(filename)
@@ -136,7 +159,13 @@ async fn send_tag(
     args: &[String],
     is_random: bool,
 ) -> Result<(), Error> {
-    let cooldown_secs = ctx.data().get_setting_u64("tag_cooldown_seconds", 5).await;
+    let cooldown_secs = ctx
+        .data()
+        .get_setting_u64(
+            "tag_cooldown_seconds",
+            settings::default_u64("tag_cooldown_seconds", 5),
+        )
+        .await;
 
     let is_edit = match ctx {
         poise::Context::Prefix(p) => p.trigger == poise::MessageDispatchTrigger::MessageEdit,
@@ -188,12 +217,25 @@ async fn send_tag(
             return Ok(());
         }
         tags::TagCooldownDecision::RejectSilently => {
+            if matches!(ctx, poise::Context::Application(_)) {
+                let _ = ctx
+                    .send(
+                        poise::CreateReply::default()
+                            .content("⏳ Tag command is on cooldown in this channel.")
+                            .ephemeral(true),
+                    )
+                    .await;
+            }
             return Ok(());
         }
     }
 
     let pool = &ctx.data().db_pool;
     let _ = db::increment_tag_uses(pool, &tag.id, Utc::now().timestamp_millis()).await;
+    let now_ams = Utc::now().with_timezone(&Amsterdam);
+    if let Some(year) = ctx.data().wrapped_recording_year(now_ams).await {
+        let _ = wrapped::db::record_tag_use(pool, &ctx.author().id.to_string(), year).await;
+    }
 
     let tag_ctx = tags::TagContext {
         author_mention: format!("<@{}>", ctx.author().id),
@@ -203,16 +245,20 @@ async fn send_tag(
     let evaluated = tags::evaluate_tag(&tag.content, &tag_ctx, tag.asset_filename.as_deref());
 
     let attachment = if let Some(filename) = &evaluated.asset_filename {
-        let asset_path = get_tag_assets_dir().join(filename);
-        if asset_path.exists() {
-            match serenity::all::CreateAttachment::path(&asset_path).await {
-                Ok(att) => Some(att),
-                Err(e) => {
-                    log::error!("Failed to attach file {:?}: {}", asset_path, e);
-                    None
+        if let Some(asset_path) = db::safe_asset_path(&get_tag_assets_dir(), filename) {
+            if asset_path.exists() {
+                match serenity::all::CreateAttachment::path(&asset_path).await {
+                    Ok(att) => Some(att),
+                    Err(e) => {
+                        log::error!("Failed to attach file {:?}: {}", asset_path, e);
+                        None
+                    }
                 }
+            } else {
+                None
             }
         } else {
+            log::warn!("Skipping unsafe tag asset filename: {:?}", filename);
             None
         }
     } else {
@@ -229,8 +275,15 @@ async fn send_tag(
         evaluated.text
     };
 
+    if text.is_empty() && attachment.is_none() {
+        return Err(user_error(format!(
+            "Tag '{}' has no displayable content or its media file is missing.",
+            tag.name
+        )));
+    }
+
     if text.len() <= 2000 {
-        let mut reply = poise::CreateReply::default();
+        let mut reply = poise::CreateReply::default().allowed_mentions(safe_allowed_mentions());
         if !text.is_empty() {
             reply = reply.content(&text);
         }
@@ -242,7 +295,9 @@ async fn send_tag(
         let chunks = split_message(&text, 2000);
         let mut first = true;
         for chunk in chunks {
-            let mut reply = poise::CreateReply::default().content(chunk);
+            let mut reply = poise::CreateReply::default()
+                .content(chunk)
+                .allowed_mentions(safe_allowed_mentions());
             if first {
                 if let Some(att) = attachment.clone() {
                     reply = reply.attachment(att);
@@ -277,7 +332,7 @@ async fn handle_tag_create_core(
     let mut asset_filename = None;
 
     if let Some(att) = attachment {
-        let ext = att.filename.split('.').next_back().unwrap_or("png");
+        let ext = sanitize_extension(&att.filename);
         let filename = format!("{}.{}", tag_id, ext);
         asset_filename = save_attachment(att, &filename).await;
     }
@@ -315,6 +370,10 @@ async fn handle_tag_create_core(
     };
 
     db::create_tag(pool, &new_tag).await?;
+    let now_ams = Utc::now().with_timezone(&Amsterdam);
+    if let Some(year) = ctx.data().wrapped_recording_year(now_ams).await {
+        let _ = wrapped::db::record_tag_create(pool, &new_tag.author_id, year).await;
+    }
     ctx.say(format!("Tag '{}' created!", tag_name)).await?;
     Ok(())
 }
@@ -343,10 +402,11 @@ async fn handle_tag_edit_core(
 
     let mut new_asset_filename = tag.asset_filename.clone();
     let mut uploaded_file = false;
+    let edit_stem = format!("{}_{}", tag.id, Utc::now().timestamp_millis());
 
     if let Some(att) = attachment {
-        let ext = att.filename.split('.').next_back().unwrap_or("png");
-        let filename = format!("{}_{}.{}", tag.id, Utc::now().timestamp_millis(), ext);
+        let ext = sanitize_extension(&att.filename);
+        let filename = format!("{}.{}", edit_stem, ext);
         if let Some(saved) = save_attachment(att, &filename).await {
             new_asset_filename = Some(saved);
             uploaded_file = true;
@@ -358,7 +418,7 @@ async fn handle_tag_edit_core(
         extract_and_download_discord_cdn_asset(
             &ctx.data().openai_client.client,
             raw_content,
-            &tag.id,
+            &edit_stem,
         )
         .await
     } else {
@@ -373,6 +433,14 @@ async fn handle_tag_edit_core(
     }
 
     db::update_tag(pool, &tag.id, &new_content, new_asset_filename.as_deref()).await?;
+
+    // Clean up the previous asset if it was replaced and no other tag references it.
+    if let Some(old_asset) = &tag.asset_filename {
+        if new_asset_filename.as_deref() != Some(old_asset.as_str()) {
+            db::delete_tag_asset_if_unused(pool, old_asset, &tag.id, &get_tag_assets_dir()).await;
+        }
+    }
+
     ctx.say(format!("Tag '{}' updated!", tag.name)).await?;
     Ok(())
 }
@@ -449,6 +517,10 @@ async fn handle_tag_alias_core(
     };
 
     db::create_tag(pool, &alias_tag).await?;
+    let now_ams = Utc::now().with_timezone(&Amsterdam);
+    if let Some(year) = ctx.data().wrapped_recording_year(now_ams).await {
+        let _ = wrapped::db::record_tag_create(pool, &alias_tag.author_id, year).await;
+    }
     ctx.say(format!(
         "Created alias '{}' for tag '{}'.",
         alias_name, existing_tag.name
@@ -474,14 +546,12 @@ async fn handle_tag_delete(ctx: Context<'_>, server_id: &str, tag_name: &str) ->
 
     // If deleting someone else's tag, require admin confirmation via buttons
     if !is_author {
-        let embed = CreateEmbed::new()
-            .title("⚠️ Warning: Force Delete Tag")
-            .description(format!(
+        let embed = create_embed_with_color("⚠️ Warning: Force Delete Tag", 0xFF4444).description(
+            format!(
                 "Are you sure you want to forcefully delete tag **{}**?\n\n**Owner:** <@{}> ({})\n**Uses:** {}",
                 tag.name, tag.author_id, tag.author_name, tag.uses
-            ))
-            .color(0xFF4444)
-            .footer(CreateEmbedFooter::new("Healthy Bot"));
+            ),
+        );
 
         let components = vec![serenity::CreateActionRow::Buttons(vec![
             serenity::CreateButton::new("confirm_force_delete")
@@ -586,8 +656,13 @@ async fn handle_tag_info(ctx: Context<'_>, server_id: &str, tag_name: &str) -> R
         })
         .unwrap_or_else(|| "Never".to_string());
 
-    let embed = CreateEmbed::new()
-        .title(format!("Tag: {}", tag.name))
+    let preview = if tag.content.trim().is_empty() {
+        "(media only)".to_string()
+    } else {
+        truncate_str(&tag.content, 200).into_owned()
+    };
+
+    let embed = create_embed_with_color(&format!("Tag: {}", tag.name), 0x00FF88)
         .field(
             "Author",
             format!("<@{}> ({})", tag.author_id, tag.author_name),
@@ -605,9 +680,7 @@ async fn handle_tag_info(ctx: Context<'_>, server_id: &str, tag_name: &str) -> R
         )
         .field("Created", created_dt, true)
         .field("Last Used", last_used_dt, true)
-        .field("Content Preview", truncate_str(&tag.content, 200), false)
-        .color(0x00FF88)
-        .footer(CreateEmbedFooter::new("Healthy Bot"));
+        .field("Content Preview", preview, false);
 
     ctx.send(poise::CreateReply::default().embed(embed)).await?;
     Ok(())
@@ -689,11 +762,8 @@ async fn handle_tag_list(
                 ));
             }
 
-            CreateEmbed::new()
-                .title(title)
-                .description(desc)
-                .color(0x00FF88)
-                .footer(CreateEmbedFooter::new("Healthy Bot"))
+            create_embed_with_color(&truncate_str(&title, 256), 0x00FF88)
+                .description(truncate_str(&desc, 4096).into_owned())
         }
     })
     .await?;
@@ -713,9 +783,7 @@ async fn handle_tag_list_prefix(
         if let Ok(p) = arg.parse::<u32>() {
             page = p;
         } else if target_user.is_none() {
-            if let Ok(u) = resolve_user(ctx, arg).await {
-                target_user = Some(u);
-            }
+            target_user = Some(resolve_user(ctx, arg).await?);
         }
     }
 
@@ -778,11 +846,8 @@ async fn handle_tag_search(
             ));
         }
 
-        CreateEmbed::new()
-            .title(title)
-            .description(desc)
-            .color(0x00FF88)
-            .footer(CreateEmbedFooter::new("Healthy Bot"))
+        create_embed_with_color(&truncate_str(&title, 256), 0x00FF88)
+            .description(truncate_str(&desc, 4096).into_owned())
     })
     .await?;
 
@@ -855,6 +920,26 @@ async fn handle_tag_export(
     Ok(())
 }
 
+/// Parse an optional `-user <query>` or positional `<query>` argument for prefix
+/// tag admin commands. Returns `Err` if a user query was provided but could not
+/// be resolved, preventing accidental server-wide actions on a typo.
+async fn parse_prefix_user_arg(
+    ctx: Context<'_>,
+    args: &[String],
+) -> Result<Option<(String, String)>, Error> {
+    let Some(first) = args.first() else {
+        return Ok(None);
+    };
+    if first == "-user" {
+        let Some(query) = args.get(1) else {
+            return Err(user_error("Missing user after `-user`."));
+        };
+        Ok(Some(resolve_user(ctx, query).await?))
+    } else {
+        Ok(Some(resolve_user(ctx, first).await?))
+    }
+}
+
 async fn handle_tag_export_prefix(
     ctx: Context<'_>,
     server_id: &str,
@@ -864,24 +949,7 @@ async fn handle_tag_export_prefix(
         return Err(user_error("Only server administrators can export tags."));
     }
 
-    let mut target_user: Option<(String, String)> = None;
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "-user" && i + 1 < args.len() {
-            if let Ok(u) = resolve_user(ctx, &args[i + 1]).await {
-                target_user = Some(u);
-            }
-            i += 2;
-        } else if target_user.is_none() {
-            if let Ok(u) = resolve_user(ctx, &args[i]).await {
-                target_user = Some(u);
-            }
-            i += 1;
-        } else {
-            i += 1;
-        }
-    }
-
+    let target_user = parse_prefix_user_arg(ctx, args).await?;
     handle_tag_export(ctx, server_id, target_user).await
 }
 
@@ -931,25 +999,95 @@ async fn handle_tag_remove_all_prefix(
         ));
     }
 
-    let mut target_user: Option<(String, String)> = None;
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "-user" && i + 1 < args.len() {
-            if let Ok(u) = resolve_user(ctx, &args[i + 1]).await {
-                target_user = Some(u);
+    let target_user = parse_prefix_user_arg(ctx, args).await?;
+
+    let scope_desc = match &target_user {
+        Some((uid, name)) => format!("all tags authored by <@{}> ({})", uid, name),
+        None => "**ALL tags on this server**".to_string(),
+    };
+
+    let embed =
+        create_embed_with_color("⚠️ Confirm Bulk Tag Deletion", 0xFF4444).description(format!(
+            "Are you sure you want to permanently delete {}? This action cannot be undone.",
+            scope_desc
+        ));
+
+    let components = vec![serenity::CreateActionRow::Buttons(vec![
+        serenity::CreateButton::new("confirm_remove_all_tags")
+            .label("Confirm Delete All")
+            .style(serenity::ButtonStyle::Danger),
+        serenity::CreateButton::new("cancel_remove_all_tags")
+            .label("Cancel")
+            .style(serenity::ButtonStyle::Secondary),
+    ])];
+
+    let reply = ctx
+        .send(
+            poise::CreateReply::default()
+                .embed(embed)
+                .components(components),
+        )
+        .await?;
+
+    let mut collector = reply
+        .message()
+        .await?
+        .await_component_interactions(ctx)
+        .author_id(ctx.author().id)
+        .timeout(std::time::Duration::from_secs(60))
+        .stream();
+
+    if let Some(interaction) = collector.next().await {
+        if interaction.data.custom_id == "confirm_remove_all_tags" {
+            let pool = &ctx.data().db_pool;
+            let author_id = target_user.as_ref().map(|(id, _)| id.as_str());
+            let (deleted_count, asset_files) =
+                db::delete_all_tags(pool, server_id, author_id).await?;
+
+            for f in asset_files.into_iter().flatten() {
+                db::delete_tag_asset_if_unused(pool, &f, "", &get_tag_assets_dir()).await;
             }
-            i += 2;
-        } else if target_user.is_none() {
-            if let Ok(u) = resolve_user(ctx, &args[i]).await {
-                target_user = Some(u);
-            }
-            i += 1;
+
+            let done_msg = match &target_user {
+                Some((_, name)) => format!("Deleted {} tags authored by {}.", deleted_count, name),
+                None => format!("Deleted all {} tags on this server.", deleted_count),
+            };
+            let _ = interaction
+                .create_response(
+                    ctx,
+                    serenity::CreateInteractionResponse::UpdateMessage(
+                        serenity::CreateInteractionResponseMessage::new()
+                            .content(done_msg)
+                            .embeds(vec![])
+                            .components(vec![]),
+                    ),
+                )
+                .await;
         } else {
-            i += 1;
+            let _ = interaction
+                .create_response(
+                    ctx,
+                    serenity::CreateInteractionResponse::UpdateMessage(
+                        serenity::CreateInteractionResponseMessage::new()
+                            .content("Bulk tag deletion cancelled.")
+                            .embeds(vec![])
+                            .components(vec![]),
+                    ),
+                )
+                .await;
         }
+    } else {
+        let _ = reply
+            .edit(
+                ctx,
+                poise::CreateReply::default()
+                    .content("Bulk tag deletion timed out.")
+                    .components(vec![]),
+            )
+            .await;
     }
 
-    handle_tag_remove_all(ctx, server_id, target_user).await
+    Ok(())
 }
 
 async fn handle_tag_cleanup(ctx: Context<'_>) -> Result<(), Error> {

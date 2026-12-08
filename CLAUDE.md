@@ -28,13 +28,16 @@ CI (`.github/workflows/rust.yml`) runs, in order: `fmt --check`, `clippy -D warn
 
 Binary (`main.rs`) + library (`lib.rs`) split; tests depend on the `healthy_bot` library crate.
 
-- **`main.rs`** — startup, DB pool config, the Poise `Framework` builder (command list, error handler, dynamic prefix), and the `event_handler` that drives the OpenAI reply flow. Also holds `build_message_content` (attachment/URL → OpenAI image parts).
-- **`lib.rs`** — the shared `Data` struct (passed to every command), the `Error`/`UserError` types, and small helpers (`truncate_str`, `user_error`).
-- **`commands.rs`** — all slash+prefix commands and their autocomplete/permission helpers.
-- **`db.rs`** — row structs (`User`, `Reminder`, `Setting`) and low-level query helpers.
+- **`main.rs`** — startup, DB pool config, the Poise `Framework` builder (command list, error handler, dynamic prefix).
+- **`lib.rs`** — the shared `Data` struct (passed to every command), `BOT_OWNER_ID`, the `Error`/`UserError` types, and shared helpers (`truncate_str`, `split_message`, `user_error`, `create_embed`, `safe_allowed_mentions`).
+- **`events.rs`** — `event_handler` driving message tracking, Markov training, OpenAI reply flow, and random chimes.
+- **`commands/`** — modular slash+prefix commands (`admin.rs`, `memory.rs`, `misc.rs`, `reminders.rs`, `settings.rs`, `tags.rs`) and shared permission/user-resolution helpers in `mod.rs`.
+- **`settings.rs`** — single source of truth (`KNOWN_SETTINGS`) for all setting keys, canonical defaults, secret-redaction flags, validation, and autocomplete recommendations.
+- **`db.rs`** — row structs (`User`, `Reminder`, `Setting`, `UserFact`, `ApiUsage`, `Tag`) and low-level SQLx query helpers.
 - **`markov.rs`** — `MarkovRepository`, fully DB-backed Markov chain storage/generation.
-- **`openai.rs`** — `OpenAIClient` and the request/response types.
-- **`tasks.rs`** — background tokio loops (reminder announcer, reminder-VC updater).
+- **`openai.rs`** — `OpenAIClient`, request/response types, and SSRF-safe / size-bounded `build_message_content`.
+- **`memory.rs`**, **`chime.rs`**, **`recent.rs`**, **`tags.rs`**, **`pagination.rs`** — pure domain logic and interactive UI pagination helpers.
+- **`tasks.rs`** — background tokio loops (reminder announcer, reminder-VC updater, memory extractor).
 
 ### Key cross-cutting patterns
 

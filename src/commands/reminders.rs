@@ -1,6 +1,6 @@
 use super::{is_server_admin, Context, Error, HOF_ROLE_ID};
 use crate::pagination::paginate;
-use crate::{create_embed, db, truncate_str, user_error};
+use crate::{create_embed, db, truncate_str, user_error, wrapped};
 use chrono::{LocalResult, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Europe::Amsterdam;
 use poise::serenity_prelude as serenity;
@@ -48,6 +48,28 @@ pub fn parse_reminder_input(input: &str) -> Vec<ParsedReminder> {
         .collect()
 }
 
+/// Determine whether a `remind` invocation is requesting a reminder list
+/// rather than creating a new reminder.
+pub fn is_reminder_listing(invoked_name: &str, input: &str) -> bool {
+    if invoked_name == "reminders" || invoked_name == "reminder" {
+        return true;
+    }
+    let parts: Vec<&str> = input.split_whitespace().collect();
+    if parts.is_empty() {
+        return true;
+    }
+    parts
+        .iter()
+        .all(|p| ["today", "tomorrow", "week", "month"].contains(p) || p.parse::<usize>().is_ok())
+}
+
+fn reminder_example_footer(now_ams: chrono::DateTime<chrono_tz::Tz>) -> CreateEmbedFooter {
+    CreateEmbedFooter::new(format!(
+        "Reminder example: !remind {} f1 time turds",
+        now_ams.format("%d-%m-%Y %H:%M")
+    ))
+}
+
 /// Manage reminders
 #[poise::command(
     slash_command,
@@ -64,7 +86,9 @@ pub async fn remind_cmd(
     let pool = &ctx.data().db_pool;
     let user_id = ctx.author().id.to_string();
     db::create_user_if_not_exists(pool, &user_id).await?;
-    let user = db::get_user(pool, &user_id).await.unwrap();
+    let user = db::get_user(pool, &user_id)
+        .await
+        .ok_or("Failed to load user")?;
 
     let input_val = input.unwrap_or_default();
     let parts: Vec<&str> = input_val.split_whitespace().collect();
@@ -144,32 +168,23 @@ pub async fn remind_cmd(
         return Ok(());
     }
 
-    // Check for listing actions
-    let mut page: usize = 1;
-    let mut filter = None;
-
-    for part in &parts {
-        if ["today", "tomorrow", "week", "month"].contains(part) {
-            filter = Some(*part);
-        } else if let Ok(p) = part.parse::<usize>() {
-            if p > 0 {
-                page = p;
-            }
-        }
-    }
-
     let invoked_name = ctx.invoked_command_name();
-    let is_listing = invoked_name == "reminders"
-        || invoked_name == "reminder"
-        || input_val.is_empty()
-        || filter.is_some()
-        || (parts.len() <= 2
-            && parts
-                .first()
-                .map(|p| p.parse::<usize>().is_ok())
-                .unwrap_or(false));
+    let is_listing = is_reminder_listing(invoked_name, &input_val);
 
     if is_listing {
+        let mut page: usize = 1;
+        let mut filter = None;
+
+        for part in &parts {
+            if ["today", "tomorrow", "week", "month"].contains(part) {
+                filter = Some(*part);
+            } else if let Ok(p) = part.parse::<usize>() {
+                if p > 0 {
+                    page = p;
+                }
+            }
+        }
+
         let mut reminders: Vec<db::Reminder> = if invoked_name == "reminders" {
             sqlx::query_as::<_, db::Reminder>("SELECT * FROM reminder")
                 .fetch_all(pool)
@@ -202,30 +217,26 @@ pub async fn remind_cmd(
         }
 
         if reminders.is_empty() {
-            let mut embed = create_embed("Reminders").footer(CreateEmbedFooter::new(format!(
-                "Reminder example: !remind {} f1 time turds",
-                now_ams.format("%d-%m-%Y %H:%M")
-            )));
-            embed = embed.description("No reminders found.");
+            let embed = create_embed("Reminders")
+                .footer(reminder_example_footer(now_ams))
+                .description("No reminders found.");
             ctx.send(poise::CreateReply::default().embed(embed)).await?;
             return Ok(());
         }
 
-        reminders.sort_by_key(|r| r.date);
+        reminders.sort_by_key(|r| r.date_utc());
 
         // Paginate: 10 reminders per page
         let page_size = 10;
         let total_pages = reminders.len().div_ceil(page_size);
 
         if page > total_pages {
-            let mut embed = create_embed("Reminders").footer(CreateEmbedFooter::new(format!(
-                "Reminder example: !remind {} f1 time turds",
-                now_ams.format("%d-%m-%Y %H:%M")
-            )));
-            embed = embed.description(format!(
-                "Page {} does not exist. Total pages: {}.",
-                page, total_pages
-            ));
+            let embed = create_embed("Reminders")
+                .footer(reminder_example_footer(now_ams))
+                .description(format!(
+                    "Page {} does not exist. Total pages: {}.",
+                    page, total_pages
+                ));
             ctx.send(poise::CreateReply::default().embed(embed)).await?;
             return Ok(());
         }
@@ -240,10 +251,7 @@ pub async fn remind_cmd(
                 "Reminders".to_string()
             };
 
-            let mut embed = create_embed(&title).footer(CreateEmbedFooter::new(format!(
-                "Reminder example: !remind {} f1 time turds",
-                now_ams.format("%d-%m-%Y %H:%M")
-            )));
+            let mut embed = create_embed(&title).footer(reminder_example_footer(now_ams));
 
             for r in &reminders[start_idx..end_idx] {
                 embed = embed.field(
@@ -285,6 +293,11 @@ pub async fn remind_cmd(
 
         if created == 0 {
             return Err(user_error("Failed to parse reminder. Make sure the formatting is correct (eg. 30-09-2022 19:24 message)."));
+        }
+
+        let now_ams = Utc::now().with_timezone(&Amsterdam);
+        if let Some(year) = ctx.data().wrapped_recording_year(now_ams).await {
+            let _ = wrapped::db::record_reminder_create(pool, &user_id, year, created as i64).await;
         }
 
         ctx.say(format!("Created {} reminders.", created)).await?;

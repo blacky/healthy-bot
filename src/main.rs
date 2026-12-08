@@ -2,7 +2,7 @@ use healthy_bot::chime;
 use healthy_bot::events;
 use healthy_bot::markov::MarkovRepository;
 use healthy_bot::openai::OpenAIClient;
-use healthy_bot::{commands, db, tasks, Data, Error, UserError};
+use healthy_bot::{commands, create_embed, db, tasks, Data, Error, UserError, BOT_OWNER_ID};
 use poise::serenity_prelude as serenity;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool};
 use std::collections::HashMap;
@@ -78,6 +78,20 @@ async fn main() {
         Err(e) => log::error!("Failed to seed tags from file: {}", e),
     }
 
+    // Clean up legacy settings before loading the settings cache
+    if let Ok(r) =
+        sqlx::query("DELETE FROM setting WHERE k LIKE 'food_%' OR k = 'bday_announce_channel'")
+            .execute(&pool)
+            .await
+    {
+        if r.rows_affected() > 0 {
+            log::info!(
+                "Cleaned up {} legacy settings from database.",
+                r.rows_affected()
+            );
+        }
+    }
+
     // Load initial settings cache
     let settings: Vec<db::Setting> = sqlx::query_as::<_, db::Setting>("SELECT k, v FROM setting")
         .fetch_all(&pool)
@@ -98,18 +112,11 @@ async fn main() {
         db_pool: pool.clone(),
         markov_repo,
         openai_client,
-        last_markov: tokio::sync::Mutex::new(
-            std::time::Instant::now() - std::time::Duration::from_secs(3600),
-        ),
-        last_openai: tokio::sync::Mutex::new(
-            std::time::Instant::now() - std::time::Duration::from_secs(3600),
-        ),
-        last_tldr: tokio::sync::Mutex::new(
-            std::time::Instant::now() - std::time::Duration::from_secs(3600),
-        ),
-        last_random_chime: tokio::sync::Mutex::new(
-            std::time::Instant::now() - std::time::Duration::from_secs(3600),
-        ),
+        last_markov: tokio::sync::Mutex::new(None),
+        last_openai: tokio::sync::Mutex::new(None),
+        last_tldr: tokio::sync::Mutex::new(None),
+        last_wrapped: tokio::sync::Mutex::new(None),
+        last_random_chime: tokio::sync::Mutex::new(None),
         chime_tally: tokio::sync::Mutex::new(chime::ChimeTally::new(
             chrono::Utc::now()
                 .with_timezone(&chrono_tz::Europe::Amsterdam)
@@ -136,7 +143,7 @@ async fn main() {
             }),
             owners: {
                 let mut owners = std::collections::HashSet::new();
-                owners.insert(serenity::UserId::new(210531463932674050));
+                owners.insert(serenity::UserId::new(BOT_OWNER_ID));
                 owners
             },
             commands: vec![
@@ -155,6 +162,7 @@ async fn main() {
                 commands::restrict(),
                 commands::t_cmd(),
                 commands::tag_slash(),
+                commands::wrapped(),
             ],
             event_handler: |ctx, event, framework, data| {
                 Box::pin(events::event_handler(ctx, event, framework, data))
@@ -202,19 +210,12 @@ async fn main() {
                             } else {
                                 "Something went wrong while running that command.".to_string()
                             };
-                            let embed = serenity::builder::CreateEmbed::new()
-                                .title("Error")
-                                .description(description)
-                                .color(0xFFFF00)
-                                .footer(serenity::builder::CreateEmbedFooter::new("Healthy Bot"));
+                            let embed = create_embed("Error").description(description);
                             let _ = ctx.send(poise::CreateReply::default().embed(embed)).await;
                         }
                         poise::FrameworkError::ArgumentParse { error, ctx, .. } => {
-                            let embed = serenity::builder::CreateEmbed::new()
-                                .title("Invalid Arguments")
-                                .description(error.to_string())
-                                .color(0xFFFF00)
-                                .footer(serenity::builder::CreateEmbedFooter::new("Healthy Bot"));
+                            let embed =
+                                create_embed("Invalid Arguments").description(error.to_string());
                             let _ = ctx.send(poise::CreateReply::default().embed(embed)).await;
                         }
                         _ => log::error!("Poise error: {:?}", error),
@@ -258,24 +259,6 @@ async fn main() {
                 .await;
                 log::info!("Background tasks started (Reminders, VC Updates, Memory)");
 
-                // One-time database cleanup for legacy settings
-                let pool = data.db_pool.clone();
-                tokio::spawn(async move {
-                    let res = sqlx::query(
-                        "DELETE FROM setting WHERE k LIKE 'food_%' OR k = 'bday_announce_channel'",
-                    )
-                    .execute(&pool)
-                    .await;
-                    if let Ok(r) = res {
-                        if r.rows_affected() > 0 {
-                            log::info!(
-                                "Cleaned up {} legacy settings from database.",
-                                r.rows_affected()
-                            );
-                        }
-                    }
-                });
-
                 // Load and set initial status
                 let settings_cache_clone = data.settings_cache.clone();
                 let ctx_clone = ctx.clone();
@@ -294,6 +277,7 @@ async fn main() {
                             "watching" => serenity::ActivityData::watching(&m),
                             "listening" => serenity::ActivityData::listening(&m),
                             "competing" => serenity::ActivityData::competing(&m),
+                            "custom" => serenity::ActivityData::custom(&m),
                             _ => serenity::ActivityData::playing(&m),
                         };
                         ctx_clone.set_activity(Some(activity));

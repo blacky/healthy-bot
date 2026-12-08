@@ -1,0 +1,17 @@
+.git
+.gitignore
+.env
+target/
+data/
+markovs/
+*.db
+*.db-shm
+*.db-wal
+scripts/*.sql
+docs/
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

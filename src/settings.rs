@@ -172,9 +172,33 @@ pub const KNOWN_SETTINGS: &[SettingDef] = &[
     },
     SettingDef {
         key: "memory_max_tokens",
-        default_value: "500",
+        default_value: "1000",
         is_secret: false,
-        recommendations: &["150", "300", "500", "1000"],
+        recommendations: &["300", "500", "1000", "2000"],
+    },
+    SettingDef {
+        key: "memory_extract_on_chat",
+        default_value: "true",
+        is_secret: false,
+        recommendations: &["true", "false"],
+    },
+    SettingDef {
+        key: "wrapped_enabled",
+        default_value: "true",
+        is_secret: false,
+        recommendations: &["true", "false"],
+    },
+    SettingDef {
+        key: "wrapped_unlock_date",
+        default_value: "12-01",
+        is_secret: false,
+        recommendations: &["12-01", "12-15", "12-20", "off"],
+    },
+    SettingDef {
+        key: "wrapped_cooldown_seconds",
+        default_value: "30",
+        is_secret: false,
+        recommendations: &["0", "15", "30", "60"],
     },
 ];
 
@@ -183,14 +207,61 @@ pub fn get_setting_def(key: &str) -> Option<&'static SettingDef> {
     KNOWN_SETTINGS.iter().find(|def| def.key == key)
 }
 
+/// Whether a setting key holds sensitive content that should be redacted from non-admins.
+pub fn is_secret_setting(key: &str) -> bool {
+    get_setting_def(key)
+        .map(|def| def.is_secret)
+        .unwrap_or_else(|| key.to_lowercase().contains("prompt"))
+}
+
+/// Return the canonical string default for a known setting key, excluding
+/// display-only placeholders like `"(not set)"` or `"(fallback to ...)"`.
+pub fn default_str(key: &str) -> Option<&'static str> {
+    get_setting_def(key)
+        .map(|def| def.default_value)
+        .filter(|v| !v.starts_with('('))
+}
+
+/// Return the canonical `u64` default for a known setting key.
+pub fn default_u64(key: &str, fallback: u64) -> u64 {
+    default_str(key)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(fallback)
+}
+
+/// Return the canonical `u32` default for a known setting key.
+pub fn default_u32(key: &str, fallback: u32) -> u32 {
+    default_str(key)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(fallback)
+}
+
+/// Return the canonical `f64` default for a known setting key.
+pub fn default_f64(key: &str, fallback: f64) -> f64 {
+    default_str(key)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(fallback)
+}
+
+/// Return the canonical `bool` default for a known setting key.
+pub fn default_bool(key: &str, fallback: bool) -> bool {
+    default_str(key)
+        .map(|v| v.eq_ignore_ascii_case("true"))
+        .unwrap_or(fallback)
+}
+
 /// Validate a setting value string against validation rules.
 pub fn validate_setting(key: &str, value: &str) -> Result<(), String> {
+    if key.starts_with('_') {
+        return Err("Internal settings starting with '_' cannot be modified directly.".to_string());
+    }
     match key {
         "markov_cooldown_seconds"
         | "ai_cooldown_seconds"
         | "tldr_cooldown_seconds"
         | "random_chime_cooldown_seconds"
         | "tag_cooldown_seconds"
+        | "wrapped_cooldown_seconds"
         | "memory_extraction_interval_seconds" => {
             value.parse::<u64>().map_err(|_| {
                 format!(
@@ -239,11 +310,19 @@ pub fn validate_setting(key: &str, value: &str) -> Result<(), String> {
                 ));
             }
         }
-        "reminder_pings" | "ai_debug" | "random_chime_relevance_check" | "memory_enabled" => {
+        "reminder_pings"
+        | "ai_debug"
+        | "random_chime_relevance_check"
+        | "memory_enabled"
+        | "memory_extract_on_chat"
+        | "wrapped_enabled" => {
             let val_lower = value.to_lowercase();
             if val_lower != "true" && val_lower != "false" {
                 return Err(format!("Value '{}' must be 'true' or 'false'.", value));
             }
+        }
+        "wrapped_unlock_date" => {
+            crate::wrapped::parse_unlock_date(value)?;
         }
         "bot_status_type" => {
             let val_lower = value.to_lowercase();

@@ -46,3 +46,13 @@ fn counts_unicode_by_char_not_byte() {
     assert_eq!(out.chars().count(), 3);
     assert!(out.ends_with('…'));
 }
+
+#[test]
+fn split_message_handles_zero_and_tiny_limits_without_looping() {
+    use healthy_bot::split_message;
+
+    assert!(split_message("hello", 0).is_empty());
+    // 4-byte emoji with limit=1 must still make forward progress instead of hanging.
+    let chunks = split_message("🎉a", 1);
+    assert_eq!(chunks, vec!["🎉", "a"]);
+}

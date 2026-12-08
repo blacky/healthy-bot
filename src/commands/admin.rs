@@ -1,5 +1,5 @@
 use super::{is_server_admin, is_user_admin, Context, Error};
-use crate::{create_embed, db, user_error};
+use crate::{create_embed, db, safe_allowed_mentions, user_error, BOT_OWNER_ID};
 use poise::serenity_prelude as serenity;
 
 /// User and database management commands
@@ -65,18 +65,31 @@ pub async fn sync(ctx: Context<'_>) -> Result<(), Error> {
 
     let allowed_bot_id = ctx.data().get_setting("allowed_bot_id").await;
 
-    let members = guild_id.members(ctx.http(), None, None).await?;
-    for member in members {
-        let is_allowed_bot = allowed_bot_id.as_deref() == Some(&member.user.id.to_string());
+    let mut after = None;
+    loop {
+        let members = guild_id.members(ctx.http(), Some(1000), after).await?;
+        if members.is_empty() {
+            break;
+        }
+        let batch_len = members.len();
+        after = members.last().map(|m| m.user.id);
 
-        if !member.user.bot || is_allowed_bot {
-            let _ = db::create_user_if_not_exists(pool, &member.user.id.to_string()).await;
-            synced_count += 1;
-        } else {
-            let _ = sqlx::query("DELETE FROM users WHERE discord_id = ?")
-                .bind(member.user.id.to_string())
-                .execute(pool)
-                .await;
+        for member in members {
+            let is_allowed_bot = allowed_bot_id.as_deref() == Some(&member.user.id.to_string());
+
+            if !member.user.bot || is_allowed_bot {
+                let _ = db::create_user_if_not_exists(pool, &member.user.id.to_string()).await;
+                synced_count += 1;
+            } else {
+                let _ = sqlx::query("DELETE FROM users WHERE discord_id = ?")
+                    .bind(member.user.id.to_string())
+                    .execute(pool)
+                    .await;
+            }
+        }
+
+        if batch_len < 1000 {
+            break;
         }
     }
 
@@ -109,12 +122,16 @@ pub async fn latest_message(
         .await?;
 
     if let Some(msg) = messages.iter().find(|m| m.author.id.get() == target_id) {
-        ctx.say(format!(
-            "<@{}>'s latest message was: {} at <t:{}>",
-            target_id,
-            msg.content_safe(ctx.cache()),
-            msg.timestamp.unix_timestamp()
-        ))
+        ctx.send(
+            poise::CreateReply::default()
+                .content(format!(
+                    "<@{}>'s latest message was: {} at <t:{}>",
+                    target_id,
+                    msg.content_safe(ctx.cache()),
+                    msg.timestamp.unix_timestamp()
+                ))
+                .allowed_mentions(safe_allowed_mentions()),
+        )
         .await?;
     } else {
         ctx.say(format!(
@@ -133,7 +150,8 @@ pub async fn inthards(
     #[description = "How many users to show (default 5)"] count: Option<i64>,
 ) -> Result<(), Error> {
     let pool = &ctx.data().db_pool;
-    let top_x = count.unwrap_or(5).unsigned_abs() as i64;
+    // Discord embeds allow at most 25 fields.
+    let top_x = count.unwrap_or(5).clamp(1, 25);
 
     let users: Vec<db::User> =
         sqlx::query_as::<_, db::User>("SELECT * FROM users ORDER BY last_message ASC LIMIT ?")
@@ -258,7 +276,7 @@ pub async fn register(ctx: Context<'_>) -> Result<(), Error> {
         .guild()
         .map(|g| g.owner_id == ctx.author().id)
         .unwrap_or(false);
-    let is_authorized_user = ctx.author().id.get() == 210531463932674050;
+    let is_authorized_user = ctx.author().id.get() == BOT_OWNER_ID;
 
     if !is_owner && !is_authorized_user {
         return Err(user_error(

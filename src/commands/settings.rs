@@ -52,9 +52,19 @@ pub async fn settings(
 
         ctx.data().set_setting(&key, &value).await?;
 
+        let is_prefix = matches!(ctx, poise::Context::Prefix(_));
+        let display_val = if is_prefix && crate::settings::is_secret_setting(&key) {
+            "[Redacted]".to_string()
+        } else {
+            value
+        };
+
         ctx.send(
             poise::CreateReply::default()
-                .content(format!("Setting {} set to {}", key, value))
+                .content(
+                    truncate_str(&format!("Setting {} set to {}", key, display_val), 2000)
+                        .into_owned(),
+                )
                 .ephemeral(true),
         )
         .await?;
@@ -94,7 +104,7 @@ pub async fn settings(
 
         if !is_admin {
             for (k, v) in &mut settings_list {
-                if k.contains("prompt") {
+                if crate::settings::is_secret_setting(k) {
                     *v = "[Redacted - Admin Only]".to_string();
                 }
             }
@@ -208,7 +218,7 @@ pub async fn autocomplete_settings_key(_ctx: Context<'_>, partial: &str) -> Vec<
 pub async fn autocomplete_settings_action(_ctx: Context<'_>, partial: &str) -> Vec<String> {
     vec!["get", "set"]
         .into_iter()
-        .filter(move |name| name.starts_with(partial))
+        .filter(move |name| name.to_lowercase().starts_with(&partial.to_lowercase()))
         .map(|name| name.to_string())
         .collect()
 }

@@ -126,3 +126,27 @@ async fn test_db_remove_multiple_reminders() {
         .unwrap();
     assert_eq!(final_count, 1); // Only #3 remains
 }
+
+#[test]
+fn test_is_reminder_listing_does_not_hijack_creation_keywords() {
+    use healthy_bot::commands::reminders::is_reminder_listing;
+
+    assert!(is_reminder_listing("remind", ""));
+    assert!(is_reminder_listing("remind", "today"));
+    assert!(is_reminder_listing("remind", "tomorrow 2"));
+    assert!(is_reminder_listing("remind", "2"));
+    assert!(is_reminder_listing("reminders", "week"));
+
+    assert!(!is_reminder_listing(
+        "remind",
+        "20-11-2026 15:00 buy groceries tomorrow"
+    ));
+    assert!(!is_reminder_listing(
+        "remind",
+        "20-11-2026 15:00 team sync this week"
+    ));
+    assert!(!is_reminder_listing(
+        "remind",
+        "20-11-2026 15:00 pay rent next month"
+    ));
+}

@@ -4,6 +4,7 @@ pub mod misc;
 pub mod reminders;
 pub mod settings;
 pub mod tags;
+pub mod wrapped;
 
 pub use admin::*;
 pub use memory::*;
@@ -11,6 +12,7 @@ pub use misc::*;
 pub use reminders::*;
 pub use settings::*;
 pub use tags::*;
+pub use wrapped::*;
 
 use crate::{db, user_error, Data, Error};
 use poise::serenity_prelude as serenity;

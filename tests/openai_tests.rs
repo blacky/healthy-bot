@@ -36,17 +36,21 @@ fn test_chat_request_max_tokens_serialization() {
         model: "gpt-4o".to_string(),
         messages: vec![],
         max_completion_tokens: Some(300),
+        response_format: Some(serde_json::json!({"type": "json_object"})),
     };
     let json = serde_json::to_string(&req).unwrap();
     assert!(json.contains("\"max_completion_tokens\":300"));
+    assert!(json.contains("\"response_format\""));
 
     let req_no_tokens = ChatRequest {
         model: "gpt-4o".to_string(),
         messages: vec![],
         max_completion_tokens: None,
+        response_format: None,
     };
     let json_no_tokens = serde_json::to_string(&req_no_tokens).unwrap();
     assert!(!json_no_tokens.contains("max_completion_tokens"));
+    assert!(!json_no_tokens.contains("response_format"));
 }
 
 #[test]
@@ -97,4 +101,51 @@ fn test_chat_response_truncation_and_refusal_deserialization() {
         resp_refusal.choices[0].message.refusal.as_deref(),
         Some("Cannot process")
     );
+}
+
+#[test]
+fn openai_client_debug_redacts_api_key() {
+    let secret = "sk-super-secret-key-12345";
+    let client = healthy_bot::openai::OpenAIClient::new(secret.to_string());
+    let dbg = format!("{:?}", client);
+    assert!(!dbg.contains(secret));
+    assert!(dbg.contains("[REDACTED]"));
+}
+
+#[test]
+fn is_public_ip_blocks_internal_and_allows_public() {
+    use healthy_bot::openai::is_public_ip;
+    use std::net::IpAddr;
+
+    // Blocked non-public addresses
+    for addr in [
+        "127.0.0.1",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "0.0.0.0",
+        "224.0.0.1",
+        "::1",
+        "::",
+        "fc00::1",
+        "fe80::1",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+    ] {
+        let ip: IpAddr = addr.parse().unwrap();
+        assert!(!is_public_ip(ip), "expected {} to be blocked", addr);
+    }
+
+    // Allowed public addresses
+    for addr in [
+        "1.1.1.1",
+        "8.8.8.8",
+        "93.184.216.34",
+        "2606:4700:4700::1111",
+    ] {
+        let ip: IpAddr = addr.parse().unwrap();
+        assert!(is_public_ip(ip), "expected {} to be allowed", addr);
+    }
 }

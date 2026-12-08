@@ -299,3 +299,67 @@ async fn test_db_set_and_get_setting() {
         Some("value_2".to_string())
     );
 }
+
+#[tokio::test]
+async fn test_manual_facts_protected_from_auto_update_delete_and_prune() {
+    let (pool, _temp) = setup_test_db().await;
+    let uid = "555";
+
+    db::add_fact_with_source(&pool, uid, "Manual pinned fact", 1, "manual")
+        .await
+        .unwrap();
+    db::add_fact_with_source(&pool, uid, "Auto fact 1", 2, "auto")
+        .await
+        .unwrap();
+    db::add_fact_with_source(&pool, uid, "Auto fact 2", 3, "auto")
+        .await
+        .unwrap();
+    db::add_fact_with_source(&pool, uid, "Auto fact 3", 4, "auto")
+        .await
+        .unwrap();
+
+    let facts = db::get_facts(&pool, uid).await;
+    let manual_id = facts[0].id;
+    let auto1_id = facts[1].id;
+
+    // Auto update cannot overwrite manual fact
+    assert!(
+        !db::update_fact(&pool, uid, manual_id, "Hijacked", 10, false)
+            .await
+            .unwrap()
+    );
+    // Auto delete cannot remove manual fact
+    assert!(!db::delete_auto_fact(&pool, uid, manual_id).await);
+
+    // Auto update works on auto fact and bumps updated_at so it survives pruning
+    assert!(
+        db::update_fact(&pool, uid, auto1_id, "Auto fact 1 refreshed", 10, false)
+            .await
+            .unwrap()
+    );
+
+    // Prune auto facts to 2: keeps manual fact + 2 most recently created/updated auto facts
+    db::prune_facts(&pool, uid, 2).await.unwrap();
+    let remaining = db::get_facts(&pool, uid).await;
+    assert_eq!(remaining.len(), 3);
+    let texts: Vec<&str> = remaining.iter().map(|f| f.fact.as_str()).collect();
+    assert!(texts.contains(&"Manual pinned fact"));
+    assert!(texts.contains(&"Auto fact 1 refreshed"));
+    assert!(texts.contains(&"Auto fact 3"));
+    assert!(!texts.contains(&"Auto fact 2"));
+}
+
+#[tokio::test]
+async fn test_get_facts_for_users_and_users_with_facts() {
+    let (pool, _temp) = setup_test_db().await;
+    db::add_fact(&pool, "u1", "Fact A", 1).await.unwrap();
+    db::add_fact(&pool, "u2", "Fact B", 2).await.unwrap();
+
+    let grouped = db::get_facts_for_users(&pool, &["u1".to_string(), "u3".to_string()]).await;
+    assert_eq!(grouped.get("u1").map(|v| v.len()), Some(1));
+    assert!(!grouped.contains_key("u2"));
+    assert!(!grouped.contains_key("u3"));
+
+    let users = db::get_users_with_facts(&pool).await.unwrap();
+    assert_eq!(users, vec!["u1".to_string(), "u2".to_string()]);
+}
