@@ -1,3 +1,7 @@
+// Poise 0.6's `#[poise::command(prefix_command)]` macro expansion (`_parse_prefix`)
+// triggers `unreachable_code` on Rust 1.100+.
+#![allow(unreachable_code)]
+
 pub mod admin;
 pub mod memory;
 pub mod misc;

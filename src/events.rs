@@ -23,12 +23,16 @@ async fn reply_safe(
     ctx: &serenity::Context,
     target: &serenity::Message,
     content: impl Into<String>,
-) -> serenity::Result<serenity::Message> {
+) -> Result<serenity::Message, Box<serenity::Error>> {
     let builder = CreateMessage::new()
         .content(content)
         .reference_message(target)
         .allowed_mentions(safe_allowed_mentions());
-    target.channel_id.send_message(&ctx.http, builder).await
+    target
+        .channel_id
+        .send_message(&ctx.http, builder)
+        .await
+        .map_err(Box::new)
 }
 
 /// System prompt for the relevance pre-check — a cheap yes/no gate that runs
