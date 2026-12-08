@@ -11,14 +11,29 @@ use chrono::Utc;
 use chrono_tz::Europe::Amsterdam;
 use poise::serenity_prelude as serenity;
 
+const RESERVED_TAG_NAMES: &[&str] = &[
+    "random", "rand", "add", "create", "edit", "rename", "alias", "delete", "del", "remove", "rm",
+    "info", "raw", "owner", "list", "search", "export", "cleanup", "seed",
+];
+
 pub fn validate_tag_name(name: &str) -> Result<(), Error> {
-    if name.len() > 100 {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(user_error("Tag name cannot be empty."));
+    }
+    if trimmed.chars().count() > 100 {
         return Err(user_error("Tag name is too long (max 100 characters)."));
     }
-    if name.chars().any(char::is_whitespace) {
+    if trimmed.chars().any(char::is_whitespace) {
         return Err(user_error(
             "Tag names must be a single word without spaces.",
         ));
+    }
+    if RESERVED_TAG_NAMES.contains(&trimmed.to_lowercase().as_str()) {
+        return Err(user_error(format!(
+            "Tag name '{}' is reserved for a tag subcommand.",
+            trimmed
+        )));
     }
     Ok(())
 }
@@ -197,14 +212,7 @@ pub(super) async fn handle_tag_create_core(
     }
 
     let tag_id = Utc::now().timestamp_nanos_opt().unwrap_or(0).to_string();
-    let (content, asset_filename) = resolve_tag_media(
-        &ctx.data().openai_client.client,
-        raw_content,
-        attachment,
-        &tag_id,
-        None,
-    )
-    .await;
+    let (content, asset_filename) = resolve_tag_media(raw_content, attachment, &tag_id, None).await;
 
     if content.is_empty() && asset_filename.is_none() {
         return Err(user_error("Tag must have content or an attachment."));
@@ -257,7 +265,6 @@ pub(super) async fn handle_tag_edit_core(
     let edit_stem = format!("{}_{}", tag.id, Utc::now().timestamp_millis());
     let raw_content = new_raw_content.unwrap_or(&tag.content);
     let (new_content, new_asset_filename) = resolve_tag_media(
-        &ctx.data().openai_client.client,
         raw_content,
         attachment,
         &edit_stem,
@@ -652,10 +659,11 @@ pub(super) async fn handle_tag_search_prefix(
     let mut i = 0;
 
     while i < args.len() {
-        if args[i] == "-user" && i + 1 < args.len() {
-            if let Ok(u) = resolve_user(ctx, &args[i + 1]).await {
-                target_user = Some(u);
-            }
+        if args[i] == "-user" {
+            let Some(query) = args.get(i + 1) else {
+                return Err(user_error("Missing user after `-user`."));
+            };
+            target_user = Some(resolve_user(ctx, query).await?);
             i += 2;
         } else {
             query_parts.push(args[i].clone());

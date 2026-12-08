@@ -1,5 +1,5 @@
 use super::{is_user_admin, reply_cooldown_ephemeral, Context, Error};
-use crate::openai::read_bounded_bytes;
+use crate::openai::{read_bounded_bytes, safe_image_client};
 use crate::{
     check_cooldown, db, now_amsterdam, resolve_display_name, safe_allowed_mentions, user_error,
     wrapped,
@@ -12,7 +12,7 @@ use std::collections::HashMap;
 const MAX_AVATAR_BYTES: usize = 4 * 1024 * 1024;
 
 /// Generate your year-end Mark / HealthyBot Wrapped card
-#[poise::command(slash_command, prefix_command)]
+#[poise::command(slash_command, prefix_command, guild_only)]
 pub async fn wrapped(
     ctx: Context<'_>,
     #[description = "Target user (admins only; defaults to yourself)"] user: Option<serenity::User>,
@@ -78,12 +78,7 @@ pub async fn wrapped(
     let username = target_user.name.clone();
 
     // Download Discord avatar PNG (preferring server-specific avatar, fallback to monogram).
-    let avatar_bytes = fetch_avatar_png(
-        &ctx.data().openai_client.client,
-        target_user,
-        guild_avatar_url.as_deref(),
-    )
-    .await;
+    let avatar_bytes = fetch_avatar_png(target_user, guild_avatar_url.as_deref()).await;
 
     let card_input = if preview_mode {
         wrapped::mock_preview_input(
@@ -250,7 +245,6 @@ async fn resolve_channel_name(ctx: Context<'_>, channel_id_str: &str) -> Option<
 }
 
 async fn fetch_avatar_png(
-    client: &reqwest::Client,
     user: &serenity::User,
     guild_avatar_url: Option<&str>,
 ) -> Option<Vec<u8>> {
@@ -268,7 +262,7 @@ async fn fetch_avatar_png(
         return None;
     }
 
-    let resp = client.get(parsed).send().await.ok()?;
+    let resp = safe_image_client().get(parsed).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }

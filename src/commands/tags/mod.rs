@@ -15,6 +15,7 @@ use handlers::*;
 /// Tag command: invoke, create, delete, or inspect tags
 #[poise::command(
     prefix_command,
+    guild_only,
     track_edits,
     track_deletion,
     rename = "t",

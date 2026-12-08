@@ -1,11 +1,12 @@
 use super::{is_server_admin, is_user_admin, Context, Error};
-use crate::{create_embed, db, safe_allowed_mentions, user_error, BOT_OWNER_ID};
+use crate::{create_embed, db, safe_allowed_mentions, truncate_str, user_error, BOT_OWNER_ID};
 use poise::serenity_prelude as serenity;
 
 /// User and database management commands
 #[poise::command(
     slash_command,
     prefix_command,
+    guild_only,
     rename = "user",
     aliases("users"),
     subcommands("authorize", "sync", "latest_message", "inthards")
@@ -116,14 +117,15 @@ pub async fn latest_message(
         .await?;
 
     if let Some(msg) = messages.iter().find(|m| m.author.id.get() == target_id) {
+        let reply_text = format!(
+            "<@{}>'s latest message was: {} at <t:{}>",
+            target_id,
+            msg.content_safe(ctx.cache()),
+            msg.timestamp.unix_timestamp()
+        );
         ctx.send(
             poise::CreateReply::default()
-                .content(format!(
-                    "<@{}>'s latest message was: {} at <t:{}>",
-                    target_id,
-                    msg.content_safe(ctx.cache()),
-                    msg.timestamp.unix_timestamp()
-                ))
+                .content(truncate_str(&reply_text, 2000).into_owned())
                 .allowed_mentions(safe_allowed_mentions()),
         )
         .await?;
@@ -138,7 +140,7 @@ pub async fn latest_message(
 }
 
 /// Show the most inactive users
-#[poise::command(slash_command, prefix_command)]
+#[poise::command(slash_command, prefix_command, guild_only)]
 pub async fn inthards(
     ctx: Context<'_>,
     #[description = "How many users to show (default 5)"] count: Option<i64>,
@@ -260,7 +262,7 @@ pub async fn restrict(
 }
 
 /// Register slash commands (Owner only)
-#[poise::command(prefix_command, hide_in_help)]
+#[poise::command(prefix_command, guild_only, hide_in_help)]
 pub async fn register(ctx: Context<'_>) -> Result<(), Error> {
     let is_owner = ctx
         .guild()

@@ -8,6 +8,7 @@ use poise::serenity_prelude as serenity;
 /// Tag management commands
 #[poise::command(
     slash_command,
+    guild_only,
     rename = "tag",
     subcommands(
         "tag_get_slash",

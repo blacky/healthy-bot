@@ -6,7 +6,7 @@ use crate::{
 use poise::serenity_prelude as serenity;
 
 /// Generate a markov chain message for a user
-#[poise::command(slash_command, prefix_command)]
+#[poise::command(slash_command, prefix_command, guild_only)]
 pub async fn markov(ctx: Context<'_>, user: Option<serenity::User>) -> Result<(), Error> {
     let cooldown_secs = ctx.data().setting_u64("markov_cooldown_seconds").await;
     if let Some(rem) = check_cooldown(&ctx.data().last_markov, cooldown_secs).await {
@@ -42,7 +42,7 @@ pub async fn markov(ctx: Context<'_>, user: Option<serenity::User>) -> Result<()
 }
 
 /// Summarize the recent conversation in the current channel
-#[poise::command(slash_command, prefix_command)]
+#[poise::command(slash_command, prefix_command, guild_only)]
 pub async fn tldr(
     ctx: Context<'_>,
     #[description = "How many recent messages to summarize (default 50, max 100)"] count: Option<
@@ -150,7 +150,7 @@ pub async fn tldr(
 }
 
 /// Show help for all commands
-#[poise::command(slash_command, prefix_command)]
+#[poise::command(slash_command, prefix_command, guild_only)]
 pub async fn help(
     ctx: Context<'_>,
     #[description = "Specific command to show help for"]

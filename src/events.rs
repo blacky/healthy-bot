@@ -70,6 +70,11 @@ async fn handle_message(
     data: &Data,
     new_message: &serenity::Message,
 ) -> Result<(), Error> {
+    // Ignore DMs: all bot features are guild-only.
+    if new_message.guild_id.is_none() {
+        return Ok(());
+    }
+
     let is_allowed_bot = if new_message.author.bot {
         data.get_setting("allowed_bot_id")
             .await

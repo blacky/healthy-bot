@@ -1,6 +1,6 @@
 //! Interactive Discord component helpers: embed pagination and confirmation dialogs.
 
-use crate::{create_embed_with_color, Data, Error};
+use crate::{create_embed_with_color, no_allowed_mentions, Data, Error};
 use poise::futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use std::future::Future;
@@ -210,7 +210,8 @@ pub async fn finish_interaction(
                 serenity::CreateInteractionResponseMessage::new()
                     .content(content.into())
                     .embeds(vec![])
-                    .components(vec![]),
+                    .components(vec![])
+                    .allowed_mentions(no_allowed_mentions()),
             ),
         )
         .await;

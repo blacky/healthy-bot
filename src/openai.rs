@@ -17,6 +17,12 @@ static SAFE_IMAGE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .expect("Failed to build safe image HTTP client")
 });
 
+/// Shared HTTP client with redirects disabled and a 15-second timeout for
+/// downloading untrusted/external media (vision URLs, Discord CDN assets, avatars).
+pub fn safe_image_client() -> &'static reqwest::Client {
+    &SAFE_IMAGE_CLIENT
+}
+
 /// Whether an OpenAI model name supports vision (image_url) inputs.
 pub fn model_supports_vision(model: &str) -> bool {
     let model_lower = model.to_lowercase();
@@ -305,14 +311,26 @@ pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_public_ip(std::net::IpAddr::V4(v4));
             }
-            let seg0 = v6.segments()[0];
+            let segs = v6.segments();
+            let seg0 = segs[0];
             let is_ula = (seg0 & 0xfe00) == 0xfc00;
             let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_doc = seg0 == 0x2001 && segs[1] == 0x0db8;
+            let is_nat64 = seg0 == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            let is_discard = seg0 == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
             !(v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || is_ula
-                || is_link_local)
+                || is_link_local
+                || is_doc
+                || is_nat64
+                || is_discard)
         }
     }
 }
@@ -330,23 +348,15 @@ pub async fn is_safe_public_url(url_str: &str) -> bool {
         return false;
     };
     let port = parsed.port_or_known_default().unwrap_or(80);
-    let host_port = format!("{}:{}", host, port);
 
-    let addrs = tokio::task::spawn_blocking(move || {
-        use std::net::ToSocketAddrs;
-        host_port
-            .to_socket_addrs()
-            .ok()
-            .map(|it| it.collect::<Vec<_>>())
-    })
-    .await
-    .ok()
-    .flatten();
-
-    match addrs {
-        Some(list) if !list.is_empty() => list.iter().all(|a| is_public_ip(a.ip())),
-        _ => false,
-    }
+    let is_safe = match tokio::net::lookup_host((host, port)).await {
+        Ok(addrs) => {
+            let list: Vec<_> = addrs.collect();
+            !list.is_empty() && list.iter().all(|a| is_public_ip(a.ip()))
+        }
+        Err(_) => false,
+    };
+    is_safe
 }
 
 /// Read an HTTP response body up to `max_bytes`, aborting early if the body

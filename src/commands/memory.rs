@@ -47,6 +47,7 @@ pub async fn reply_facts(ctx: Context<'_>, discord_id: &str, self_view: bool) ->
 #[poise::command(
     slash_command,
     prefix_command,
+    guild_only,
     subcommands(
         "memory_view",
         "memory_forget_slash",
@@ -387,6 +388,7 @@ pub async fn memory_insert(
 /// Remember a fact about a user without notifying them (admin only)
 #[poise::command(
     slash_command,
+    guild_only,
     default_member_permissions = "ADMINISTRATOR",
     hide_in_help,
     rename = "remember"

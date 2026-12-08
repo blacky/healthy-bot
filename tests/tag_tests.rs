@@ -494,3 +494,18 @@ async fn test_search_tags_escapes_like_wildcards() {
     let names = db::search_tag_names(&pool, server_id, "100%", 10).await;
     assert_eq!(names, vec!["100%_real".to_string()]);
 }
+
+#[test]
+fn test_validate_tag_name_rejects_empty_spaces_and_reserved() {
+    use healthy_bot::commands::tags::validate_tag_name;
+
+    assert!(validate_tag_name("valid_tag").is_ok());
+    assert!(validate_tag_name("").is_err());
+    assert!(validate_tag_name("   ").is_err());
+    assert!(validate_tag_name("two words").is_err());
+    assert!(validate_tag_name("delete").is_err());
+    assert!(validate_tag_name("DELETE").is_err());
+    assert!(validate_tag_name("add").is_err());
+    assert!(validate_tag_name("search").is_err());
+    assert!(validate_tag_name(&"a".repeat(101)).is_err());
+}

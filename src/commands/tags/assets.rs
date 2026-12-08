@@ -76,13 +76,18 @@ pub async fn save_attachment(
     None
 }
 
-async fn download_discord_cdn_url(
-    client: &reqwest::Client,
-    url: &str,
-    file_stem: &str,
-) -> Option<String> {
-    let resp = client
-        .get(url)
+async fn download_discord_cdn_url(url: &str, file_stem: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if host != "cdn.discordapp.com" && host != "media.discordapp.net" {
+        return None;
+    }
+
+    let resp = crate::openai::safe_image_client()
+        .get(parsed)
         .header(
             reqwest::header::USER_AGENT,
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
@@ -109,14 +114,13 @@ async fn download_discord_cdn_url(
 }
 
 async fn extract_and_download_discord_cdn_asset(
-    client: &reqwest::Client,
     content: &str,
     file_stem: &str,
 ) -> (String, Option<String>) {
     // 1. Check for {attach:https://cdn.discordapp.com/attachments/...}
     if let Some(caps) = ATTACH_REGEX.captures(content) {
         if let Some(m) = caps.get(1) {
-            if let Some(filename) = download_discord_cdn_url(client, m.as_str(), file_stem).await {
+            if let Some(filename) = download_discord_cdn_url(m.as_str(), file_stem).await {
                 let cleaned = ATTACH_REGEX.replace(content, "").trim().to_string();
                 return (cleaned, Some(filename));
             }
@@ -125,7 +129,7 @@ async fn extract_and_download_discord_cdn_asset(
 
     // 2. Check for bare Discord CDN attachment URL in content
     if let Some(m) = URL_REGEX.find(content) {
-        if let Some(filename) = download_discord_cdn_url(client, m.as_str(), file_stem).await {
+        if let Some(filename) = download_discord_cdn_url(m.as_str(), file_stem).await {
             let cleaned = URL_REGEX.replace(content, "").trim().to_string();
             return (cleaned, Some(filename));
         }
@@ -137,7 +141,6 @@ async fn extract_and_download_discord_cdn_asset(
 /// Resolve a tag's content and optional local asset filename from an uploaded
 /// attachment or embedded Discord CDN link, falling back to `existing_asset`.
 pub async fn resolve_tag_media(
-    client: &reqwest::Client,
     raw_content: &str,
     attachment: Option<&serenity::all::Attachment>,
     file_stem: &str,
@@ -152,7 +155,7 @@ pub async fn resolve_tag_media(
     }
 
     let (cleaned_content, cdn_asset) =
-        extract_and_download_discord_cdn_asset(client, raw_content, file_stem).await;
+        extract_and_download_discord_cdn_asset(raw_content, file_stem).await;
     let final_asset = cdn_asset.or(existing_asset);
     (cleaned_content, final_asset)
 }

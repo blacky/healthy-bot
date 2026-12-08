@@ -74,6 +74,7 @@ fn reminder_example_footer(now_ams: chrono::DateTime<chrono_tz::Tz>) -> CreateEm
 #[poise::command(
     slash_command,
     prefix_command,
+    guild_only,
     rename = "remind",
     aliases("reminder", "reminders")
 )]
@@ -153,7 +154,8 @@ pub async fn remind_cmd(
             ));
         }
 
-        ctx.say(response.trim()).await?;
+        ctx.say(truncate_str(response.trim(), 2000).into_owned())
+            .await?;
         return Ok(());
     }
 

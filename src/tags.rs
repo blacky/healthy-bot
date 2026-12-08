@@ -18,13 +18,44 @@ pub struct EvaluatedTag {
     pub asset_filename: Option<String>,
 }
 
+/// Maximum expanded byte length of a tag template during evaluation (prevents
+/// exponential `{set}`/`{get}` memory-exhaustion DoS).
+pub const MAX_TAG_EVAL_LEN: usize = 16 * 1024;
+/// Maximum byte length stored for a single `{set:k|v}` variable.
+const MAX_TAG_VAR_LEN: usize = 4 * 1024;
+/// Maximum number of distinct `{set:...}` variables per tag evaluation.
+const MAX_TAG_VARS: usize = 32;
+
+const ESCAPED_LBRACE: char = '\u{FDD0}';
+const ESCAPED_RBRACE: char = '\u{FDD1}';
+
+fn escape_braces(s: &str) -> String {
+    s.replace('{', &ESCAPED_LBRACE.to_string())
+        .replace('}', &ESCAPED_RBRACE.to_string())
+}
+
+fn unescape_braces(s: String) -> String {
+    s.replace(ESCAPED_LBRACE, "{").replace(ESCAPED_RBRACE, "}")
+}
+
+fn truncate_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Evaluates a tag's template content safely, resolving variables, ranges, and conditionals.
 pub fn evaluate_tag(
     raw_content: &str,
     ctx: &TagContext<'_>,
     asset_filename: Option<&str>,
 ) -> EvaluatedTag {
-    let mut text = raw_content.to_string();
+    let mut text = truncate_bytes(raw_content, MAX_TAG_EVAL_LEN).to_string();
     let mut vars: HashMap<String, String> = HashMap::new();
 
     // Iterate up to 50 passes to prevent infinite loops from any malformed input
@@ -40,11 +71,21 @@ pub fn evaluate_tag(
         let inner = &text[start + 1..end];
         let replacement = evaluate_inner_block(inner, ctx, &mut vars);
 
+        let replaced_len = end + 1 - start;
+        let new_len = text.len() - replaced_len + replacement.len();
+        if new_len > MAX_TAG_EVAL_LEN {
+            let allowed = MAX_TAG_EVAL_LEN.saturating_sub(text.len() - replaced_len);
+            let clipped = truncate_bytes(&replacement, allowed);
+            text.replace_range(start..=end, clipped);
+            break;
+        }
+
         text.replace_range(start..=end, &replacement);
     }
 
+    let final_text = unescape_braces(text);
     EvaluatedTag {
-        text: text.trim().to_string(),
+        text: final_text.trim().to_string(),
         asset_filename: asset_filename.map(|s| s.to_string()),
     }
 }
@@ -57,14 +98,17 @@ fn evaluate_inner_block(
     if inner == "user" {
         ctx.author_mention.clone()
     } else if inner == "nick" {
-        ctx.author_name.clone()
+        escape_braces(&ctx.author_name)
     } else if inner == "args" {
-        ctx.args.join(" ")
+        escape_braces(&ctx.args.join(" "))
     } else if inner == "randonline" {
         ctx.author_mention.clone()
     } else if let Some(rest) = inner.strip_prefix("arg:") {
         if let Ok(idx) = rest.parse::<usize>() {
-            ctx.args.get(idx).cloned().unwrap_or_default()
+            ctx.args
+                .get(idx)
+                .map(|s| escape_braces(s))
+                .unwrap_or_default()
         } else {
             String::new()
         }
@@ -82,7 +126,10 @@ fn evaluate_inner_block(
         String::new()
     } else if let Some(rest) = inner.strip_prefix("set:") {
         if let Some((k, v)) = rest.split_once('|') {
-            vars.insert(k.to_string(), v.to_string());
+            if vars.len() < MAX_TAG_VARS || vars.contains_key(k) {
+                let capped = truncate_bytes(v, MAX_TAG_VAR_LEN).to_string();
+                vars.insert(k.to_string(), capped);
+            }
         }
         String::new()
     } else if let Some(rest) = inner.strip_prefix("get:") {
@@ -381,5 +428,35 @@ mod tests {
         );
         assert!(!channels.contains_key(&ch1)); // ch1 was at t6, >3600s ago relative to t4000
         assert!(channels.contains_key(&ch3));
+    }
+
+    #[test]
+    fn test_billion_laughs_expansion_is_bounded() {
+        let seed = "A".repeat(256);
+        let bomb = format!("{{set:x|{}}}", seed)
+            + &"{set:x|{get:x}{get:x}{get:x}{get:x}}".repeat(12)
+            + "{get:x}";
+        let ctx = TagContext {
+            author_mention: "<@123>".into(),
+            author_name: "Alice".into(),
+            args: &[],
+        };
+        let eval = evaluate_tag(&bomb, &ctx, None);
+        assert!(eval.text.len() <= MAX_TAG_EVAL_LEN);
+    }
+
+    #[test]
+    fn test_user_args_and_nick_cannot_inject_template_directives() {
+        let args = vec!["{set:x|pwned}{get:x}{range:1|9}".to_string()];
+        let ctx = TagContext {
+            author_mention: "<@123>".into(),
+            author_name: "{range:1|9}".into(),
+            args: &args,
+        };
+        let eval = evaluate_tag("Hi {nick}, you passed {arg:0} ({args})", &ctx, None);
+        assert_eq!(
+            eval.text,
+            "Hi {range:1|9}, you passed {set:x|pwned}{get:x}{range:1|9} ({set:x|pwned}{get:x}{range:1|9})"
+        );
     }
 }

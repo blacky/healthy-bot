@@ -4,7 +4,7 @@ use crate::{create_embed, db, parse_activity, truncate_str, user_error};
 use poise::serenity_prelude as serenity;
 
 /// View or modify bot settings
-#[poise::command(slash_command, prefix_command)]
+#[poise::command(slash_command, prefix_command, guild_only)]
 pub async fn settings(
     ctx: Context<'_>,
     #[description = "Action (get, set)"]
@@ -149,7 +149,7 @@ pub async fn settings(
 }
 
 /// Set the bot's status activity
-#[poise::command(slash_command, prefix_command)]
+#[poise::command(slash_command, prefix_command, guild_only)]
 pub async fn status(
     ctx: Context<'_>,
     #[description = "Activity type"]
@@ -191,8 +191,14 @@ pub async fn status(
         .set_setting("bot_status_message", &message)
         .await?;
 
-    ctx.say(format!("Status updated to: {} {}", activity_type, message))
-        .await?;
+    ctx.say(
+        truncate_str(
+            &format!("Status updated to: {} {}", activity_type, message),
+            2000,
+        )
+        .into_owned(),
+    )
+    .await?;
     Ok(())
 }
 

@@ -118,6 +118,9 @@ async fn main() {
         .options(poise::FrameworkOptions {
             command_check: Some(|ctx: Context<'_>| {
                 Box::pin(async move {
+                    if ctx.guild_id().is_none() {
+                        return Ok(false);
+                    }
                     if ctx.author().bot {
                         let cache = ctx.data().settings_cache.read().await;
                         let is_allowed = cache
