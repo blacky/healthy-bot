@@ -362,3 +362,29 @@ fn test_render_wrapped_preview_png() {
         std::fs::write(dir.join("dynamic_user3_coral.png"), &png3).expect("write coral preview");
     }
 }
+
+#[test]
+fn test_mock_preview_varies_chronotype_across_users() {
+    use std::collections::HashSet;
+
+    let mut chronotypes = HashSet::new();
+    for i in 0..32 {
+        let input = wrapped::mock_preview_input(
+            format!("user_{}", i),
+            format!("User {}", i),
+            format!("user_{}", i),
+            None,
+            None,
+            2027,
+        );
+        let (_, chrono) = input.stats.peak_hour_and_chronotype();
+        chronotypes.insert(chrono);
+    }
+
+    assert_eq!(
+        chronotypes.len(),
+        4,
+        "Expected mock_preview_input to exercise all 4 chronotype motifs, got: {:?}",
+        chronotypes
+    );
+}

@@ -396,3 +396,56 @@ async fn test_db_reminder_and_user_crud_helpers() {
     assert!(db::delete_reminder(&pool, rid).await.unwrap());
     assert!(db::get_reminder(&pool, rid).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn test_collect_health_report() {
+    use chrono::TimeZone;
+    use chrono_tz::Europe::Amsterdam;
+    use healthy_bot::wrapped;
+
+    let (pool, _temp) = setup_test_db().await;
+
+    db::create_user_if_not_exists(&pool, "u1").await.unwrap();
+    db::add_fact_with_source(&pool, "u1", "Auto fact", 1000, "auto")
+        .await
+        .unwrap();
+    db::add_fact_with_source(&pool, "u1", "Manual fact", 2000, "manual")
+        .await
+        .unwrap();
+
+    let ts = Amsterdam.with_ymd_and_hms(2027, 5, 10, 14, 0, 0).unwrap();
+    let words = wrapped::extract_trackable_words("deploy server coffee");
+    wrapped::db::record_message_activity(&pool, "u1", "ch1", ts, 3, 20, 0, false, &words)
+        .await
+        .unwrap();
+    wrapped::db::record_ai_chat(&pool, "u1", 2027, 150)
+        .await
+        .unwrap();
+    wrapped::db::record_tag_use(&pool, "u1", 2027)
+        .await
+        .unwrap();
+    wrapped::db::record_reminder_create(&pool, "u1", 2027, 2)
+        .await
+        .unwrap();
+
+    let report = db::collect_health_report(&pool, 2027).await.unwrap();
+    assert!(report.is_healthy());
+    assert!(report.migrations_applied >= 6);
+    assert_eq!(report.migrations_failed, 0);
+    assert!(report.latest_migration.is_some());
+    assert!(report.missing_wrapped_tables.is_empty());
+    assert_eq!(report.active_wrapped_year, 2027);
+    assert_eq!(report.wrapped_users, 1);
+    assert_eq!(report.wrapped_messages, 1);
+    assert_eq!(report.wrapped_words, 3);
+    assert_eq!(report.wrapped_ai_chats, 1);
+    assert_eq!(report.wrapped_tags_used, 1);
+    assert_eq!(report.wrapped_reminders_created, 2);
+    assert_eq!(
+        report.wrapped_last_active_date.as_deref(),
+        Some("2027-05-10")
+    );
+    assert_eq!(report.total_users, 1);
+    assert_eq!(report.auto_facts, 1);
+    assert_eq!(report.manual_facts, 1);
+}

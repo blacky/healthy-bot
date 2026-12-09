@@ -911,3 +911,176 @@ pub async fn seed_tags_from_file_if_present(
     }
     Ok(None)
 }
+
+pub const WRAPPED_TABLES: [&str; 6] = [
+    "user_yearly_stats",
+    "user_monthly_stats",
+    "user_hourly_stats",
+    "user_yearly_words",
+    "user_yearly_channel_stats",
+    "wrapped_cache",
+];
+
+#[derive(Debug, Clone)]
+pub struct HealthReport {
+    pub db_ping_ms: u128,
+    pub journal_mode: String,
+    pub migrations_applied: i64,
+    pub migrations_failed: i64,
+    pub latest_migration: Option<(i64, String)>,
+    pub missing_wrapped_tables: Vec<&'static str>,
+    pub active_wrapped_year: i32,
+    pub wrapped_users: i64,
+    pub wrapped_messages: i64,
+    pub wrapped_words: i64,
+    pub wrapped_ai_chats: i64,
+    pub wrapped_tags_used: i64,
+    pub wrapped_reminders_created: i64,
+    pub wrapped_cached_blurbs: i64,
+    pub wrapped_last_active_date: Option<String>,
+    pub total_users: i64,
+    pub active_reminders: i64,
+    pub total_tags: i64,
+    pub markov_pairs: i64,
+    pub auto_facts: i64,
+    pub manual_facts: i64,
+}
+
+impl HealthReport {
+    pub fn is_healthy(&self) -> bool {
+        self.migrations_failed == 0 && self.missing_wrapped_tables.is_empty()
+    }
+}
+
+/// Collect a snapshot of database, migration, Wrapped tracking, and core table health.
+pub async fn collect_health_report(
+    pool: &SqlitePool,
+    active_wrapped_year: i32,
+) -> sqlx::Result<HealthReport> {
+    let ping_start = std::time::Instant::now();
+    let _: (i64,) = sqlx::query_as("SELECT 1").fetch_one(pool).await?;
+    let db_ping_ms = ping_start.elapsed().as_millis();
+
+    let journal_mode: String = sqlx::query_as::<_, (String,)>("PRAGMA journal_mode")
+        .fetch_one(pool)
+        .await
+        .map(|(m,)| m)
+        .unwrap_or_else(|_| "unknown".to_string());
+
+    let (migrations_applied,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1")
+            .fetch_one(pool)
+            .await
+            .unwrap_or((0,));
+    let (migrations_failed,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 0")
+            .fetch_one(pool)
+            .await
+            .unwrap_or((0,));
+    let latest_migration: Option<(i64, String)> = sqlx::query_as(
+        "SELECT version, description FROM _sqlx_migrations \
+         WHERE success = 1 ORDER BY version DESC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+
+    let existing_tables: std::collections::HashSet<String> =
+        sqlx::query_as::<_, (String,)>("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .map(|(n,)| n)
+            .collect();
+
+    let missing_wrapped_tables: Vec<&'static str> = WRAPPED_TABLES
+        .iter()
+        .copied()
+        .filter(|t| !existing_tables.contains(*t))
+        .collect();
+
+    let (
+        wrapped_users,
+        wrapped_messages,
+        wrapped_words,
+        wrapped_ai_chats,
+        wrapped_tags_used,
+        wrapped_reminders_created,
+        wrapped_last_active_date,
+    ) = if existing_tables.contains("user_yearly_stats") {
+        sqlx::query_as::<_, (i64, i64, i64, i64, i64, i64, Option<String>)>(
+            "SELECT COUNT(*), \
+                    COALESCE(SUM(messages_sent), 0), \
+                    COALESCE(SUM(words_sent), 0), \
+                    COALESCE(SUM(ai_chats), 0), \
+                    COALESCE(SUM(tags_used), 0), \
+                    COALESCE(SUM(reminders_created), 0), \
+                    MAX(last_active_date) \
+             FROM user_yearly_stats WHERE year = ?",
+        )
+        .bind(active_wrapped_year)
+        .fetch_one(pool)
+        .await?
+    } else {
+        (0, 0, 0, 0, 0, 0, None)
+    };
+
+    let wrapped_cached_blurbs = if existing_tables.contains("wrapped_cache") {
+        sqlx::query_as::<_, (i64,)>("SELECT COUNT(*) FROM wrapped_cache WHERE year = ?")
+            .bind(active_wrapped_year)
+            .fetch_one(pool)
+            .await
+            .map(|(c,)| c)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let (total_users,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
+        .fetch_one(pool)
+        .await?;
+    let (active_reminders,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM reminder")
+        .fetch_one(pool)
+        .await?;
+    let (total_tags,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM tags")
+        .fetch_one(pool)
+        .await?;
+    let (markov_pairs,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM markov_model")
+        .fetch_one(pool)
+        .await?;
+    let (auto_facts,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM user_fact WHERE source = 'auto'")
+            .fetch_one(pool)
+            .await
+            .unwrap_or((0,));
+    let (manual_facts,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM user_fact WHERE source = 'manual'")
+            .fetch_one(pool)
+            .await
+            .unwrap_or((0,));
+
+    Ok(HealthReport {
+        db_ping_ms,
+        journal_mode,
+        migrations_applied,
+        migrations_failed,
+        latest_migration,
+        missing_wrapped_tables,
+        active_wrapped_year,
+        wrapped_users,
+        wrapped_messages,
+        wrapped_words,
+        wrapped_ai_chats,
+        wrapped_tags_used,
+        wrapped_reminders_created,
+        wrapped_cached_blurbs,
+        wrapped_last_active_date,
+        total_users,
+        active_reminders,
+        total_tags,
+        markov_pairs,
+        auto_facts,
+        manual_facts,
+    })
+}

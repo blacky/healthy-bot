@@ -497,10 +497,10 @@ fn write_chronotype_motif(svg: &mut String, chronotype: &str, palette: &WrappedP
             // Concentric orbital lunar arcs on the right side of the hero
             let _ = writeln!(
                 svg,
-                r##"    <circle cx="820" cy="220" r="240" fill="none" stroke="{pri}" stroke-width="2" opacity="0.16"/>
-    <circle cx="820" cy="220" r="185" fill="none" stroke="{sec}" stroke-width="1.5" opacity="0.18"/>
-    <circle cx="820" cy="220" r="130" fill="none" stroke="{pri}" stroke-width="2" opacity="0.22"/>
-    <circle cx="820" cy="220" r="75" fill="{pri}" opacity="0.10"/>"##,
+                r##"    <circle cx="820" cy="220" r="240" fill="none" stroke="{pri}" stroke-width="2.5" opacity="0.22"/>
+    <circle cx="820" cy="220" r="185" fill="none" stroke="{sec}" stroke-width="2" opacity="0.24"/>
+    <circle cx="820" cy="220" r="130" fill="none" stroke="{pri}" stroke-width="2.5" opacity="0.28"/>
+    <circle cx="820" cy="220" r="75" fill="{pri}" opacity="0.16"/>"##,
                 pri = palette.primary,
                 sec = palette.secondary
             );
@@ -509,10 +509,10 @@ fn write_chronotype_motif(svg: &mut String, chronotype: &str, palette: &WrappedP
             // Architectural rising sunburst beams from the lower-right horizon
             let _ = writeln!(
                 svg,
-                r##"    <path d="M 780 420 L 520 0 L 590 0 Z" fill="{pri}" opacity="0.09"/>
-    <path d="M 780 420 L 660 0 L 740 0 Z" fill="{sec}" opacity="0.10"/>
-    <path d="M 780 420 L 810 0 L 900 0 Z" fill="{pri}" opacity="0.12"/>
-    <circle cx="780" cy="404" r="110" fill="{pri}" opacity="0.14"/>"##,
+                r##"    <path d="M 780 420 L 520 0 L 590 0 Z" fill="{pri}" opacity="0.14"/>
+    <path d="M 780 420 L 660 0 L 740 0 Z" fill="{sec}" opacity="0.16"/>
+    <path d="M 780 420 L 810 0 L 900 0 Z" fill="{pri}" opacity="0.18"/>
+    <circle cx="780" cy="404" r="110" fill="{pri}" opacity="0.22"/>"##,
                 pri = palette.primary,
                 sec = palette.secondary
             );
@@ -521,9 +521,9 @@ fn write_chronotype_motif(svg: &mut String, chronotype: &str, palette: &WrappedP
             // Crisp diagonal architectural stripe bands across the upper right
             let _ = writeln!(
                 svg,
-                r##"    <path d="M 560 0 L 620 0 L 420 404 L 360 404 Z" fill="{pri}" opacity="0.07"/>
-    <path d="M 670 0 L 730 0 L 530 404 L 470 404 Z" fill="{sec}" opacity="0.09"/>
-    <path d="M 780 0 L 840 0 L 640 404 L 580 404 Z" fill="{pri}" opacity="0.11"/>"##,
+                r##"    <path d="M 560 0 L 620 0 L 420 404 L 360 404 Z" fill="{pri}" opacity="0.13"/>
+    <path d="M 670 0 L 730 0 L 530 404 L 470 404 Z" fill="{sec}" opacity="0.16"/>
+    <path d="M 780 0 L 840 0 L 640 404 L 580 404 Z" fill="{pri}" opacity="0.19"/>"##,
                 pri = palette.primary,
                 sec = palette.secondary
             );
@@ -532,9 +532,9 @@ fn write_chronotype_motif(svg: &mut String, chronotype: &str, palette: &WrappedP
             // Prime-time chatter: smooth kinetic wave contours
             let _ = writeln!(
                 svg,
-                r##"    <path d="M 0 340 C 240 240, 560 410, 900 260" fill="none" stroke="{pri}" stroke-width="2.5" opacity="0.20"/>
-    <path d="M 0 370 C 260 280, 580 430, 900 300" fill="none" stroke="{sec}" stroke-width="2" opacity="0.18"/>
-    <path d="M 0 310 C 220 200, 540 380, 900 220" fill="none" stroke="{pri}" stroke-width="1.5" opacity="0.12"/>"##,
+                r##"    <path d="M 0 340 C 240 240, 560 410, 900 260" fill="none" stroke="{pri}" stroke-width="3" opacity="0.28"/>
+    <path d="M 0 370 C 260 280, 580 430, 900 300" fill="none" stroke="{sec}" stroke-width="2.5" opacity="0.24"/>
+    <path d="M 0 310 C 220 200, 540 380, 900 220" fill="none" stroke="{pri}" stroke-width="2" opacity="0.18"/>"##,
                 pri = palette.primary,
                 sec = palette.secondary
             );

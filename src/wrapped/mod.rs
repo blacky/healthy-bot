@@ -414,6 +414,10 @@ pub fn format_compact(n: i64) -> String {
 
 /// Build realistic placeholder data so admins can preview the 2027 Wrapped card
 /// design before a full year of activity has accumulated.
+///
+/// Varies the chronotype (`hourly_messages`), busiest month, and vibe title
+/// deterministically by `user_id` so previewing different users showcases all 4
+/// hero background motifs alongside each user's dynamic avatar/role palette.
 pub fn mock_preview_input(
     user_id: String,
     display_name: String,
@@ -422,6 +426,61 @@ pub fn mock_preview_input(
     role_color_rgb: Option<u32>,
     year: i32,
 ) -> WrappedCardInput {
+    // 64-bit FNV-1a hash mod 4 to cycle deterministically across all 4 chronotypes.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in user_id.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let archetype_idx = (hash % 4) as usize;
+
+    let (monthly_messages, hourly_messages, vibe_title) = match archetype_idx {
+        // 0: Prime-time chatter (kinetic wave contours)
+        0 => (
+            [
+                940, 1_120, 1_280, 1_050, 1_310, 1_190, 870, 980, 1_440, 1_890, 1_510, 1_240,
+            ],
+            [
+                410, 290, 140, 60, 25, 18, 35, 110, 240, 390, 480, 560, 620, 690, 740, 810, 880,
+                960, 1_120, 1_310, 1_480, 1_620, 1_140, 702,
+            ],
+            "Late-night server architect",
+        ),
+        // 1: Night owl (orbital lunar arcs)
+        1 => (
+            [
+                640, 790, 920, 1_680, 1_120, 980, 760, 810, 1_050, 1_210, 1_140, 990,
+            ],
+            [
+                1_280, 1_490, 1_760, 1_320, 860, 420, 140, 60, 80, 120, 190, 240, 310, 350, 380,
+                420, 460, 510, 620, 710, 790, 840, 920, 1_060,
+            ],
+            "3 AM chaos theorist",
+        ),
+        // 2: Early bird (architectural sunrise beams)
+        2 => (
+            [
+                1_180, 1_040, 1_260, 1_190, 1_840, 1_320, 960, 1_020, 1_290, 1_210, 1_150, 1_090,
+            ],
+            [
+                90, 45, 20, 15, 40, 180, 680, 1_240, 1_710, 1_480, 1_190, 940, 780, 690, 620, 580,
+                540, 510, 460, 390, 310, 220, 150, 110,
+            ],
+            "First-coffee server mayor",
+        ),
+        // 3: Daytime regular (diagonal architectural stripes)
+        _ => (
+            [
+                890, 960, 1_140, 1_080, 1_210, 1_150, 1_020, 1_090, 1_790, 1_380, 1_240, 1_110,
+            ],
+            [
+                120, 70, 35, 20, 15, 30, 140, 320, 580, 840, 1_020, 1_180, 1_390, 1_560, 1_690,
+                1_480, 1_290, 1_040, 810, 640, 510, 390, 260, 180,
+            ],
+            "Midday banter specialist",
+        ),
+    };
+
     let stats = WrappedStats {
         user_id,
         year,
@@ -446,13 +505,8 @@ pub fn mock_preview_input(
         message_rank: 2,
         total_ranked_users: 28,
         ai_token_rank: Some(3),
-        monthly_messages: [
-            940, 1_120, 1_280, 1_050, 1_310, 1_190, 870, 980, 1_440, 1_890, 1_510, 1_240,
-        ],
-        hourly_messages: [
-            410, 290, 140, 60, 25, 18, 35, 110, 240, 390, 480, 560, 620, 690, 740, 810, 880, 960,
-            1_120, 1_310, 1_480, 1_620, 1_140, 702,
-        ],
+        monthly_messages,
+        hourly_messages,
         top_words: vec![
             ("bro".to_string(), 612),
             ("gaming".to_string(), 488),
@@ -465,7 +519,7 @@ pub fn mock_preview_input(
     };
 
     let blurb = WrappedBlurb {
-        vibe_title: "Late-night server architect".to_string(),
+        vibe_title: vibe_title.to_string(),
         roast_text: "Fourteen thousand messages and somehow still asking Mark for a tldr every Friday night. At least your 41-day streak proves you never actually closed Discord.".to_string(),
         markov_quote: Some(
             "Honestly if we just reboot the container after coffee it will probably stop screaming at midnight."

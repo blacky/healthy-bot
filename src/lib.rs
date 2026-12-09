@@ -27,6 +27,7 @@ pub const BOT_OWNER_ID: u64 = 210531463932674050;
 
 #[derive(Debug)]
 pub struct Data {
+    pub started_at: std::time::Instant,
     pub db_pool: SqlitePool,
     pub markov_repo: MarkovRepository,
     pub openai_client: OpenAIClient,

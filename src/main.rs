@@ -101,6 +101,7 @@ async fn main() {
     let openai_client = OpenAIClient::new(openai_key);
 
     let data = Data {
+        started_at: std::time::Instant::now(),
         db_pool: pool.clone(),
         markov_repo,
         openai_client,
@@ -154,6 +155,7 @@ async fn main() {
                 commands::t_cmd(),
                 commands::tag_slash(),
                 commands::wrapped(),
+                commands::health(),
             ],
             event_handler: |ctx, event, framework, data| {
                 Box::pin(events::event_handler(ctx, event, framework, data))
