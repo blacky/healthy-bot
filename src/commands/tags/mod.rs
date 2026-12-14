@@ -28,7 +28,7 @@ pub async fn t_cmd(ctx: Context<'_>, #[rest] input: Option<String>) -> Result<()
     let input_str = input.unwrap_or_default();
     let trimmed = input_str.trim();
     if trimmed.is_empty() {
-        ctx.say("Usage: `!t <tagname> [args]` | `!t random` | `!t add <name> <content>` | `!t edit <name> <content>` | `!t rename <old> <new>` | `!t alias <tag> <alias>` | `!t delete <name>` | `!t info <name>` (or `!t raw` / `!t owner <name>`) | `!t list [user] [page]` | `!t search <query>` | `!t export` | `!t remove all` | `!t cleanup` | `!t seed`").await?;
+        ctx.say("Usage: `!t <tagname> [args]` | `!t random` | `!t add <name> <content>` | `!t edit <name> <content>` | `!t rename <old> <new>` | `!t alias <tag> <alias>` | `!t delete <name>` | `!t info <name>` (or `!t owner <name>`) | `!t raw <name>` | `!t list [user] [page]` | `!t search <query>` | `!t export` | `!t remove all` | `!t cleanup` | `!t seed`").await?;
         return Ok(());
     }
 
@@ -113,11 +113,17 @@ pub async fn t_cmd(ctx: Context<'_>, #[rest] input: Option<String>) -> Result<()
                 handle_tag_delete(ctx, &server_id, tag_name).await
             }
         }
-        "info" | "raw" | "owner" => {
+        "info" | "owner" => {
             let Some(tag_name) = rest_vec.first() else {
                 return Err(user_error("Please specify a tag name."));
             };
             handle_tag_info(ctx, &server_id, tag_name).await
+        }
+        "raw" => {
+            let Some(tag_name) = rest_vec.first() else {
+                return Err(user_error("Please specify a tag name."));
+            };
+            handle_tag_raw(ctx, &server_id, tag_name).await
         }
         "list" => handle_tag_list_prefix(ctx, &server_id, &rest_vec).await,
         "search" => handle_tag_search_prefix(ctx, &server_id, &rest_vec).await,

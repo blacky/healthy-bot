@@ -238,6 +238,95 @@ pub fn check_and_update_tag_cooldown(
     TagCooldownDecision::Permitted
 }
 
+/// Discord's maximum character count for a single message.
+pub const MAX_DISCORD_MESSAGE_CHARS: usize = 2000;
+/// Wrapper length of ```` ```\n ```` + ```` \n``` ```` around each raw code-block chunk.
+const RAW_CODEBLOCK_OVERHEAD_CHARS: usize = 8;
+/// Maximum number of raw content characters per fenced code-block message.
+pub const MAX_RAW_CODEBLOCK_CHUNK_CHARS: usize =
+    MAX_DISCORD_MESSAGE_CHARS - RAW_CODEBLOCK_OVERHEAD_CHARS;
+
+/// Formatted output for `!t raw` / `/tag raw`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RawTagOutput {
+    /// The tag has no text content (e.g. media-only tag).
+    Empty,
+    /// One or more Discord messages, each wrapped in a fenced code block (```` ``` ````)
+    /// and guaranteed to be at most [`MAX_DISCORD_MESSAGE_CHARS`] characters.
+    CodeBlocks(Vec<String>),
+    /// Exact raw bytes attached as a `.txt` file (used when content contains ```` ``` ````).
+    Attachment { filename: String, bytes: Vec<u8> },
+}
+
+fn sanitize_raw_filename(tag_name: &str) -> String {
+    let cleaned: String = tag_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    let stem = if cleaned.is_empty() {
+        "tag"
+    } else {
+        cleaned.as_str()
+    };
+    format!("{stem}.txt")
+}
+
+/// Split `content` into consecutive slices each containing at most `max_chars`
+/// Unicode scalar values, preferring newline boundaries in the second half of a
+/// chunk when available. Concatenating all returned slices reproduces `content`
+/// byte-for-byte.
+fn split_raw_chunks(content: &str, max_chars: usize) -> Vec<&str> {
+    if content.is_empty() || max_chars == 0 {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < content.len() {
+        let remaining = &content[start..];
+        let end_rel = match remaining.char_indices().nth(max_chars) {
+            Some((byte_idx, _)) => byte_idx,
+            None => remaining.len(),
+        };
+        let end = start + end_rel;
+        if end == content.len() {
+            chunks.push(&content[start..end]);
+            break;
+        }
+        let slice = &content[start..end];
+        let split_at = match slice.rfind('\n') {
+            Some(nl_rel) if nl_rel >= slice.len() / 2 => start + nl_rel + 1,
+            _ => end,
+        };
+        chunks.push(&content[start..split_at]);
+        start = split_at;
+    }
+    chunks
+}
+
+/// Format a tag's full raw content for Discord without truncating or mutating it.
+///
+/// - Empty content yields [`RawTagOutput::Empty`].
+/// - Content containing triple backticks (```` ``` ````) yields [`RawTagOutput::Attachment`]
+///   so Discord's fenced code block syntax is never broken and the exact raw bytes are preserved.
+/// - All other content is split losslessly into fenced code-block messages of at most 2000 chars.
+pub fn format_raw_tag(tag_name: &str, content: &str) -> RawTagOutput {
+    if content.is_empty() {
+        return RawTagOutput::Empty;
+    }
+    if content.contains("```") {
+        return RawTagOutput::Attachment {
+            filename: sanitize_raw_filename(tag_name),
+            bytes: content.as_bytes().to_vec(),
+        };
+    }
+    let blocks = split_raw_chunks(content, MAX_RAW_CODEBLOCK_CHUNK_CHARS)
+        .into_iter()
+        .map(|chunk| format!("```\n{chunk}\n```"))
+        .collect();
+    RawTagOutput::CodeBlocks(blocks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,5 +547,89 @@ mod tests {
             eval.text,
             "Hi {range:1|9}, you passed {set:x|pwned}{get:x}{range:1|9} ({set:x|pwned}{get:x}{range:1|9})"
         );
+    }
+
+    #[test]
+    fn test_format_raw_tag_empty() {
+        assert_eq!(format_raw_tag("gypsies", ""), RawTagOutput::Empty);
+    }
+
+    #[test]
+    fn test_format_raw_tag_short_single_codeblock() {
+        let content = "{set:a|{range:1|6}}hello *world*";
+        let out = format_raw_tag("2022", content);
+        assert_eq!(
+            out,
+            RawTagOutput::CodeBlocks(vec![format!("```\n{content}\n```")])
+        );
+    }
+
+    #[test]
+    fn test_format_raw_tag_triple_backticks_uses_attachment() {
+        let content = "before\n```rust\nfn main() {}\n```\nafter";
+        let out = format_raw_tag("my tag?🚀", content);
+        assert_eq!(
+            out,
+            RawTagOutput::Attachment {
+                filename: "mytag.txt".to_string(),
+                bytes: content.as_bytes().to_vec(),
+            }
+        );
+
+        let emoji_only = format_raw_tag("🥸", content);
+        assert_eq!(
+            emoji_only,
+            RawTagOutput::Attachment {
+                filename: "tag.txt".to_string(),
+                bytes: content.as_bytes().to_vec(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_format_raw_tag_long_content_splits_losslessly_within_limit() {
+        let line = "abcdefghij".repeat(10); // 100 chars
+        let content = (0..45)
+            .map(|i| format!("{i:02}:{line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let RawTagOutput::CodeBlocks(blocks) = format_raw_tag("big", &content) else {
+            panic!("expected CodeBlocks");
+        };
+        assert!(blocks.len() >= 3);
+        let mut reconstructed = String::new();
+        for block in &blocks {
+            assert!(
+                block.chars().count() <= MAX_DISCORD_MESSAGE_CHARS,
+                "block exceeded 2000 chars: {}",
+                block.chars().count()
+            );
+            let inner = block
+                .strip_prefix("```\n")
+                .and_then(|s| s.strip_suffix("\n```"))
+                .expect("block must be wrapped in fenced code block");
+            reconstructed.push_str(inner);
+        }
+        assert_eq!(reconstructed, content);
+    }
+
+    #[test]
+    fn test_format_raw_tag_multibyte_unicode_chunking() {
+        let content = "🎉".repeat(MAX_RAW_CODEBLOCK_CHUNK_CHARS + 5);
+        let RawTagOutput::CodeBlocks(blocks) = format_raw_tag("party", &content) else {
+            panic!("expected CodeBlocks");
+        };
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].chars().count(), MAX_DISCORD_MESSAGE_CHARS);
+        let reconstructed: String = blocks
+            .iter()
+            .map(|b| {
+                b.strip_prefix("```\n")
+                    .unwrap()
+                    .strip_suffix("\n```")
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(reconstructed, content);
     }
 }

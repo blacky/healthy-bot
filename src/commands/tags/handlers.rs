@@ -4,8 +4,8 @@ use super::assets::{get_tag_assets_dir, resolve_tag_media};
 use crate::commands::{guild_id_or_default, is_server_admin, resolve_user, Context, Error};
 use crate::pagination::{confirm_dialog, finish_interaction, paginate, paginate_async};
 use crate::{
-    create_embed_with_color, db, safe_allowed_mentions, split_message, tags, truncate_str,
-    user_error, wrapped,
+    create_embed_with_color, db, no_allowed_mentions, safe_allowed_mentions, split_message, tags,
+    truncate_str, user_error, wrapped,
 };
 use chrono::Utc;
 use chrono_tz::Europe::Amsterdam;
@@ -459,33 +459,75 @@ pub(super) async fn handle_tag_info(
         })
         .unwrap_or_else(|| "Never".to_string());
 
-    let preview = if tag.content.trim().is_empty() {
-        "(media only)".to_string()
-    } else {
-        truncate_str(&tag.content, 200).into_owned()
-    };
-
-    let embed = create_embed_with_color(&format!("Tag: {}", tag.name), 0x00FF88)
-        .field(
-            "Author",
-            format!("<@{}> ({})", tag.author_id, tag.author_name),
-            true,
-        )
-        .field("Uses", tag.uses.to_string(), true)
-        .field(
-            "Has Local Media",
-            if tag.asset_filename.is_some() {
-                "Yes"
-            } else {
-                "No"
-            },
-            true,
-        )
-        .field("Created", created_dt, true)
-        .field("Last Used", last_used_dt, true)
-        .field("Content Preview", preview, false);
+    let embed =
+        create_embed_with_color(&truncate_str(&format!("Tag: {}", tag.name), 256), 0x00FF88)
+            .field(
+                "Author",
+                format!("<@{}> ({})", tag.author_id, tag.author_name),
+                true,
+            )
+            .field("Uses", tag.uses.to_string(), true)
+            .field(
+                "Has Local Media",
+                if tag.asset_filename.is_some() {
+                    "Yes"
+                } else {
+                    "No"
+                },
+                true,
+            )
+            .field("Created", created_dt, true)
+            .field("Last Used", last_used_dt, true);
 
     ctx.send(poise::CreateReply::default().embed(embed)).await?;
+    Ok(())
+}
+
+pub(super) async fn handle_tag_raw(
+    ctx: Context<'_>,
+    server_id: &str,
+    tag_name: &str,
+) -> Result<(), Error> {
+    let pool = &ctx.data().db_pool;
+    let Some(tag) = db::get_tag(pool, server_id, tag_name).await else {
+        return Err(user_error(format!("Tag '{}' not found.", tag_name)));
+    };
+
+    match tags::format_raw_tag(&tag.name, &tag.content) {
+        tags::RawTagOutput::Empty => {
+            let msg = if tag.asset_filename.is_some() {
+                format!("Tag '{}' has no text content (media only).", tag.name)
+            } else {
+                format!("Tag '{}' has no text content.", tag.name)
+            };
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(msg)
+                    .allowed_mentions(no_allowed_mentions()),
+            )
+            .await?;
+        }
+        tags::RawTagOutput::CodeBlocks(blocks) => {
+            for block in blocks {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content(block)
+                        .allowed_mentions(no_allowed_mentions()),
+                )
+                .await?;
+            }
+        }
+        tags::RawTagOutput::Attachment { filename, bytes } => {
+            let attachment = serenity::all::CreateAttachment::bytes(bytes, filename);
+            ctx.send(
+                poise::CreateReply::default()
+                    .attachment(attachment)
+                    .allowed_mentions(no_allowed_mentions()),
+            )
+            .await?;
+        }
+    }
+
     Ok(())
 }
 

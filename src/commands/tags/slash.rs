@@ -162,7 +162,7 @@ pub async fn tag_info_slash(
     handle_tag_info(ctx, &server_id, &name).await
 }
 
-/// View a tag's raw content and metadata
+/// View a tag's full raw content
 #[poise::command(slash_command, rename = "raw")]
 pub async fn tag_raw_slash(
     ctx: Context<'_>,
@@ -171,7 +171,7 @@ pub async fn tag_raw_slash(
     name: String,
 ) -> Result<(), Error> {
     let server_id = guild_id_or_default(ctx);
-    handle_tag_info(ctx, &server_id, &name).await
+    handle_tag_raw(ctx, &server_id, &name).await
 }
 
 /// View a tag's owner and metadata
