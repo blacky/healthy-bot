@@ -4,6 +4,7 @@
 use crate::chime;
 use crate::commands;
 use crate::db;
+use crate::embeds;
 use crate::memory;
 use crate::openai::{
     build_message_content, model_supports_vision, sanitize_name, ChatMessage,
@@ -51,6 +52,119 @@ pub const RELEVANCE_SYSTEM_PROMPT: &str =
      interjection would be welcome and add value, or 'NO' otherwise. Prefer NO \
      when the conversation is private, sensitive, heated, or would not benefit \
      from a bot interjecting.";
+
+const MENTION_PROMPT_HINT: &str =
+    "To mention/ping someone in this server, write @name using their username or \
+     nickname — it will automatically become a real Discord ping. Only ping someone \
+     when it actually fits.";
+
+/// Format slash-command metadata on a bot message (e.g. `/markov` invoked by Alice)
+/// so Mark knows what command produced an earlier bot response.
+#[allow(deprecated)]
+fn format_interaction_prefix(msg: &serenity::Message) -> Option<String> {
+    let inter = msg.interaction.as_ref()?;
+    let cmd = inter.name.trim();
+    if cmd.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "[Response to /{} invoked by {}]",
+        cmd, inter.user.name
+    ))
+}
+
+/// Render a message's text with human-readable `@mentions` and any slash-command
+/// interaction header.
+fn display_message_text(ctx: &serenity::Context, msg: &serenity::Message) -> String {
+    let safe = msg.content_safe(&ctx.cache);
+    let trimmed = safe.trim();
+    match format_interaction_prefix(msg) {
+        Some(prefix) if trimmed.is_empty() => prefix,
+        Some(prefix) => format!("{}\n{}", prefix, trimmed),
+        None => trimmed.to_string(),
+    }
+}
+
+/// Build the list of server members Mark can `@mention` (excluding the bot itself),
+/// marking active conversation participants so ambiguous nicknames resolve to them.
+fn collect_mention_candidates(
+    ctx: &serenity::Context,
+    guild_id: Option<serenity::GuildId>,
+    self_id: serenity::UserId,
+    participants: &[serenity::User],
+) -> Vec<embeds::MentionCandidate> {
+    let participant_ids: std::collections::HashSet<u64> = participants
+        .iter()
+        .filter(|u| u.id != self_id)
+        .map(|u| u.id.get())
+        .collect();
+
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut candidates: Vec<embeds::MentionCandidate> = Vec::new();
+
+    let push_user = |candidates: &mut Vec<embeds::MentionCandidate>,
+                     uid: u64,
+                     username: &str,
+                     global_name: Option<&str>,
+                     nick: Option<&str>| {
+        let mut names = Vec::new();
+        if let Some(n) = nick.map(str::trim).filter(|s| !s.is_empty()) {
+            names.push(n.to_string());
+        }
+        if let Some(g) = global_name.map(str::trim).filter(|s| !s.is_empty()) {
+            names.push(g.to_string());
+        }
+        let u_trimmed = username.trim();
+        if !u_trimmed.is_empty() {
+            names.push(u_trimmed.to_string());
+            let sanitized = sanitize_name(u_trimmed);
+            if sanitized != u_trimmed {
+                names.push(sanitized);
+            }
+        }
+        if !names.is_empty() {
+            candidates.push(embeds::MentionCandidate {
+                user_id: uid,
+                names,
+                is_participant: participant_ids.contains(&uid),
+            });
+        }
+    };
+
+    if let Some(gid) = guild_id {
+        if let Some(guild) = ctx.cache.guild(gid) {
+            for (uid, member) in &guild.members {
+                if *uid == self_id {
+                    continue;
+                }
+                if seen.insert(uid.get()) {
+                    push_user(
+                        &mut candidates,
+                        uid.get(),
+                        &member.user.name,
+                        member.user.global_name.as_deref(),
+                        member.nick.as_deref(),
+                    );
+                }
+            }
+        }
+    }
+
+    for user in participants {
+        if user.id == self_id || !seen.insert(user.id.get()) {
+            continue;
+        }
+        push_user(
+            &mut candidates,
+            user.id.get(),
+            &user.name,
+            user.global_name.as_deref(),
+            None,
+        );
+    }
+
+    candidates
+}
 
 /// Handle incoming Discord events for message tracking, Markov training, and AI interactions.
 pub async fn event_handler(
@@ -202,6 +316,40 @@ async fn handle_ai_reply(
     }
     chain_messages.reverse(); // Chronological (oldest-first)
 
+    // Fetch recent channel messages immediately before the oldest message in the
+    // reply chain (or before `new_message` when there is no reply chain). This
+    // gives Mark surrounding context such as `!markov @user` posted right before
+    // a Markov output, or recent chat before a standalone `@Mark` ping.
+    let context_limit = data.setting_u32("ai_context_messages").await.min(20) as u8;
+    let lead_in_messages: Vec<serenity::Message> = if context_limit > 0 {
+        let anchor_id = chain_messages
+            .first()
+            .map(|m| m.id)
+            .unwrap_or(new_message.id);
+        let mut excluded_ids: std::collections::HashSet<u64> =
+            chain_messages.iter().map(|m| m.id.get()).collect();
+        excluded_ids.insert(new_message.id.get());
+
+        match new_message
+            .channel_id
+            .messages(
+                &ctx.http,
+                serenity::builder::GetMessages::new()
+                    .before(anchor_id)
+                    .limit(context_limit),
+            )
+            .await
+        {
+            Ok(fetched) => embeds::merge_lead_in_messages(fetched, &excluded_ids, |m| m.id.get()),
+            Err(e) => {
+                log::warn!("Failed to fetch channel lead-in context: {:?}", e);
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
     // Collect all unique human participants from the trigger message and
     // the entire reply chain so Mark has memory for everyone involved.
     let guild_nicks = collect_guild_nicks(ctx, new_message.guild_id);
@@ -213,12 +361,24 @@ async fn handle_ai_reply(
         memory_users.extend(ancestor.mentions.iter().cloned());
     }
 
-    // Append what the bot remembers about all participants, if anything.
-    let bot_context =
+    // Include lead-in authors/mentions as mention tie-break participants too,
+    // without pulling their long-term memory facts into the system prompt.
+    let mut mention_participants = memory_users.clone();
+    for msg in &lead_in_messages {
+        mention_participants.push(msg.author.clone());
+        mention_participants.extend(msg.mentions.iter().cloned());
+    }
+    let mention_candidates =
+        collect_mention_candidates(ctx, new_message.guild_id, self_id, &mention_participants);
+
+    // Append what the bot remembers about all participants and the mention hint.
+    let mut bot_context =
         match build_memory_prefix_for_users(data, &memory_users, self_id, &guild_nicks).await {
             Some(mem) => format!("{}\n\n{}", bot_context, mem),
             None => bot_context,
         };
+    bot_context.push_str("\n\n");
+    bot_context.push_str(MENTION_PROMPT_HINT);
 
     let mut messages = Vec::new();
     messages.push(ChatMessage {
@@ -227,10 +387,74 @@ async fn handle_ai_reply(
         content: ChatMessageRequestContent::Text(bot_context),
     });
 
+    // Emit channel lead-in context (text + pure Discord embeds, no external fetches).
+    let mut lead_in_chat_messages: Vec<ChatMessage> = Vec::new();
+    for msg in &lead_in_messages {
+        let mut text = display_message_text(ctx, msg);
+        if let Some(embed_block) = embeds::format_message_embeds_plain(msg) {
+            if text.is_empty() {
+                text = embed_block;
+            } else {
+                text = format!("{}\n{}", text, embed_block);
+            }
+        }
+        if text.is_empty() {
+            continue;
+        }
+        let role = if msg.author.id == self_id {
+            "assistant"
+        } else {
+            "user"
+        };
+        lead_in_chat_messages.push(ChatMessage {
+            role: role.to_string(),
+            name: Some(sanitize_name(&msg.author.name)),
+            content: ChatMessageRequestContent::Text(text),
+        });
+    }
+
+    if !lead_in_chat_messages.is_empty() {
+        messages.push(ChatMessage {
+            role: "system".to_string(),
+            name: None,
+            content: ChatMessageRequestContent::Text(
+                "Recent channel messages immediately before this conversation (for surrounding \
+                 context, e.g. commands like !markov that triggered an earlier message):"
+                    .to_string(),
+            ),
+        });
+        messages.extend(lead_in_chat_messages);
+        if !chain_messages.is_empty() {
+            messages.push(ChatMessage {
+                role: "system".to_string(),
+                name: None,
+                content: ChatMessageRequestContent::Text("Direct reply thread:".to_string()),
+            });
+        }
+    }
+
+    // Enrich trigger message and reply chain with full tweets, Spotify oEmbed
+    // fallback, and Discord embeds. Allocate the outbound fetch budget newest-first
+    // so the trigger message and immediate parent always take priority.
+    let mut external_fetch_budget: usize = 3;
+    let trigger_display = display_message_text(ctx, new_message);
+    let enriched_trigger =
+        embeds::enrich_message(new_message, &trigger_display, &mut external_fetch_budget).await;
+
     let chain_len = chain_messages.len();
+    let mut enriched_chain: Vec<Option<embeds::EnrichedMessage>> = vec![None; chain_len];
+    for idx in (0..chain_len).rev() {
+        let display = display_message_text(ctx, &chain_messages[idx]);
+        enriched_chain[idx] = Some(
+            embeds::enrich_message(&chain_messages[idx], &display, &mut external_fetch_budget)
+                .await,
+        );
+    }
+
     for (idx, msg) in chain_messages.iter().enumerate() {
-        let content_trimmed = msg.content.trim();
-        if content_trimmed.is_empty() && msg.attachments.is_empty() {
+        let enriched = enriched_chain[idx].take().unwrap_or_default();
+        if enriched.text.is_empty() && msg.attachments.is_empty() && enriched.image_urls.is_empty()
+        {
             continue;
         }
 
@@ -243,8 +467,13 @@ async fn handle_ai_reply(
         // Strip images from older ancestors to save tokens; keep only for immediate parent.
         let is_immediate_parent = idx + 1 == chain_len;
         let include_images = supports_vision && is_immediate_parent;
-        let content_payload =
-            build_message_content(content_trimmed, &msg.attachments, include_images).await;
+        let content_payload = build_message_content(
+            &enriched.text,
+            &msg.attachments,
+            &enriched.image_urls,
+            include_images,
+        )
+        .await;
 
         messages.push(ChatMessage {
             role: role.to_string(),
@@ -253,13 +482,20 @@ async fn handle_ai_reply(
         });
     }
 
-    let prompt = new_message.content.trim();
-    if prompt.is_empty() && new_message.attachments.is_empty() {
+    if enriched_trigger.text.is_empty()
+        && new_message.attachments.is_empty()
+        && enriched_trigger.image_urls.is_empty()
+    {
         return Ok(());
     }
 
-    let prompt_payload =
-        build_message_content(prompt, &new_message.attachments, supports_vision).await;
+    let prompt_payload = build_message_content(
+        &enriched_trigger.text,
+        &new_message.attachments,
+        &enriched_trigger.image_urls,
+        supports_vision,
+    )
+    .await;
 
     messages.push(ChatMessage {
         role: "user".to_string(),
@@ -387,16 +623,18 @@ async fn handle_ai_reply(
                             new_message.author.name
                         );
                     }
-                    if content.len() <= 2000 {
-                        let _ = reply_safe(ctx, new_message, content).await;
+                    let resolved_content =
+                        embeds::resolve_outgoing_mentions(content, &mention_candidates);
+                    if resolved_content.len() <= 2000 {
+                        let _ = reply_safe(ctx, new_message, resolved_content).await;
                         log::info!("OpenAI replied to {}", new_message.author.name);
                     } else {
                         log::info!(
                             "OpenAI response too long ({} chars), splitting...",
-                            content.len()
+                            resolved_content.len()
                         );
                         let mut last_sent: Option<serenity::Message> = None;
-                        for chunk in split_message(content, 2000) {
+                        for chunk in split_message(&resolved_content, 2000) {
                             let sent = if let Some(ref prev) = last_sent {
                                 reply_safe(ctx, prev, chunk).await.ok()
                             } else {
@@ -639,10 +877,20 @@ pub async fn try_random_chime(
     let bot_id = ctx.cache.current_user().id;
     let entries: Vec<recent::RecentMessage> = recent_messages
         .iter()
-        .map(|m| recent::RecentMessage {
-            author_name: m.author.name.clone(),
-            content: m.content_safe(&ctx.cache),
-            is_bot: m.author.id == bot_id,
+        .map(|m| {
+            let mut content = m.content_safe(&ctx.cache);
+            if let Some(embed_block) = embeds::format_message_embeds_plain(m) {
+                if content.trim().is_empty() {
+                    content = embed_block;
+                } else {
+                    content = format!("{}\n{}", content.trim(), embed_block);
+                }
+            }
+            recent::RecentMessage {
+                author_name: m.author.name.clone(),
+                content,
+                is_bot: m.author.id == bot_id,
+            }
         })
         .collect();
 
@@ -697,6 +945,9 @@ pub async fn try_random_chime(
     {
         system_prompt = format!("{}\n\n{}", system_prompt, mem);
     }
+    system_prompt = format!("{}\n\n{}", system_prompt, MENTION_PROMPT_HINT);
+    let mention_candidates =
+        collect_mention_candidates(ctx, new_message.guild_id, bot_id, &chime_users);
     let messages = recent::build_chat_messages(&system_prompt, &entries);
 
     log::info!(
@@ -710,6 +961,7 @@ pub async fn try_random_chime(
             if let Some(choice) = response.choices.first() {
                 let content = choice.message.content_text().trim();
                 if !content.is_empty() {
+                    let resolved = embeds::resolve_outgoing_mentions(content, &mention_candidates);
                     // Post as a standalone message (no reply-ping) so it reads as
                     // casually joining in. Chimes are meant to be short; truncate
                     // to Discord's 2000-char limit rather than splitting.
@@ -718,7 +970,7 @@ pub async fn try_random_chime(
                         .send_message(
                             &ctx.http,
                             CreateMessage::new()
-                                .content(truncate_str(content, 2000).into_owned())
+                                .content(truncate_str(&resolved, 2000).into_owned())
                                 .allowed_mentions(safe_allowed_mentions()),
                         )
                         .await

@@ -387,11 +387,58 @@ fn clean_mime_type(raw: Option<&str>) -> &str {
         .unwrap_or("image/jpeg")
 }
 
-/// Build chat message request content with vision support, downloading attachments
-/// and base64-encoding images when vision is enabled.
+/// Fetch an external image URL with SSRF protection, no redirects, and a 10 MiB
+/// cap, returning a base64 `ContentPart::ImageUrl` on success.
+async fn fetch_safe_image_part(url: &str) -> Option<ContentPart> {
+    if !is_safe_public_url(url).await {
+        log::warn!("Blocked unsafe or non-public image URL: {}", url);
+        return None;
+    }
+
+    match SAFE_IMAGE_CLIENT.get(url).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|val| val.to_str().ok())
+                .map(|s| s.to_string());
+
+            let is_image = content_type
+                .as_deref()
+                .map(|ct| ct.starts_with("image/"))
+                .unwrap_or(false);
+
+            if is_image {
+                if let Some(bytes) = read_bounded_bytes(resp, MAX_VISION_IMAGE_BYTES).await {
+                    use base64::{engine::general_purpose, Engine as _};
+                    let base64_data = general_purpose::STANDARD.encode(&bytes);
+                    let mime_type = clean_mime_type(content_type.as_deref());
+                    let data_url = format!("data:{};base64,{}", mime_type, base64_data);
+                    return Some(ContentPart::ImageUrl {
+                        image_url: ImageUrlTarget {
+                            url: data_url,
+                            detail: Some("low".to_string()),
+                        },
+                    });
+                } else {
+                    log::warn!("Image URL exceeded size limit or failed to read: {}", url);
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(e) => {
+            log::error!("Failed to fetch image URL {}: {:?}", url, e);
+        }
+    }
+    None
+}
+
+/// Build chat message request content with vision support, downloading attachments,
+/// inline image URLs, and extra embed/tweet image URLs when vision is enabled.
 pub async fn build_message_content(
     text: &str,
     attachments: &[poise::serenity_prelude::Attachment],
+    extra_image_urls: &[String],
     supports_vision: bool,
 ) -> ChatMessageRequestContent {
     if !supports_vision {
@@ -469,54 +516,35 @@ pub async fn build_message_content(
     }
 
     // 2. Process image URLs from text (with SSRF protection, no redirects, and size cap)
+    let mut seen_urls = std::collections::HashSet::new();
     if image_count < 2 {
         for mat in IMAGE_URL_REGEX.find_iter(text) {
             if image_count >= 2 {
                 break;
             }
-
             let url = mat.as_str();
-            if !is_safe_public_url(url).await {
-                log::warn!("Blocked unsafe or non-public image URL: {}", url);
+            if !seen_urls.insert(url.to_string()) {
                 continue;
             }
+            if let Some(part) = fetch_safe_image_part(url).await {
+                parts.push(part);
+                image_count += 1;
+            }
+        }
+    }
 
-            match SAFE_IMAGE_CLIENT.get(url).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    let content_type = resp
-                        .headers()
-                        .get(reqwest::header::CONTENT_TYPE)
-                        .and_then(|val| val.to_str().ok())
-                        .map(|s| s.to_string());
-
-                    let is_image = content_type
-                        .as_deref()
-                        .map(|ct| ct.starts_with("image/"))
-                        .unwrap_or(false);
-
-                    if is_image {
-                        if let Some(bytes) = read_bounded_bytes(resp, MAX_VISION_IMAGE_BYTES).await
-                        {
-                            use base64::{engine::general_purpose, Engine as _};
-                            let base64_data = general_purpose::STANDARD.encode(&bytes);
-                            let mime_type = clean_mime_type(content_type.as_deref());
-                            let data_url = format!("data:{};base64,{}", mime_type, base64_data);
-                            parts.push(ContentPart::ImageUrl {
-                                image_url: ImageUrlTarget {
-                                    url: data_url,
-                                    detail: Some("low".to_string()),
-                                },
-                            });
-                            image_count += 1;
-                        } else {
-                            log::warn!("Image URL exceeded size limit or failed to read: {}", url);
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    log::error!("Failed to fetch image URL {}: {:?}", url, e);
-                }
+    // 3. Process extra image URLs (from Discord embeds and fetched tweet photos)
+    if image_count < 2 {
+        for url in extra_image_urls {
+            if image_count >= 2 {
+                break;
+            }
+            if !seen_urls.insert(url.clone()) {
+                continue;
+            }
+            if let Some(part) = fetch_safe_image_part(url).await {
+                parts.push(part);
+                image_count += 1;
             }
         }
     }

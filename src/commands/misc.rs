@@ -1,7 +1,7 @@
 use super::{reply_cooldown_ephemeral, Context, Error};
 use crate::openai::{ChatMessage, ChatMessageRequestContent};
 use crate::{
-    check_cooldown, db, recent, safe_allowed_mentions, split_message, user_error, wrapped,
+    check_cooldown, db, embeds, recent, safe_allowed_mentions, split_message, user_error, wrapped,
 };
 use poise::serenity_prelude as serenity;
 
@@ -76,11 +76,21 @@ pub async fn tldr(
 
     let entries: Vec<recent::RecentMessage> = messages
         .iter()
-        .map(|m| recent::RecentMessage {
-            author_name: m.author.name.clone(),
+        .map(|m| {
             // content_safe renders mentions as names instead of raw <@id> tokens.
-            content: m.content_safe(ctx.cache()),
-            is_bot: m.author.bot,
+            let mut content = m.content_safe(ctx.cache());
+            if let Some(embed_block) = embeds::format_message_embeds_plain(m) {
+                if content.trim().is_empty() {
+                    content = embed_block;
+                } else {
+                    content = format!("{}\n{}", content.trim(), embed_block);
+                }
+            }
+            recent::RecentMessage {
+                author_name: m.author.name.clone(),
+                content,
+                is_bot: m.author.bot,
+            }
         })
         .collect();
 

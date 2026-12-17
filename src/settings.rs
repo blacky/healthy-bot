@@ -147,6 +147,12 @@ pub const KNOWN_SETTINGS: &[SettingDef] = &[
         recommendations: &["150", "300", "500", "1000", "2000"],
     },
     SettingDef {
+        key: "ai_context_messages",
+        default_value: "5",
+        is_secret: false,
+        recommendations: &["0", "5", "10", "15"],
+    },
+    SettingDef {
         key: "memory_enabled",
         default_value: "true",
         is_secret: false,
@@ -305,6 +311,17 @@ pub fn validate_setting(key: &str, value: &str) -> Result<(), String> {
             value
                 .parse::<u32>()
                 .map_err(|_| format!("Value '{}' must be a non-negative integer.", value))?;
+        }
+        "ai_context_messages" => {
+            let n = value
+                .parse::<u8>()
+                .map_err(|_| format!("Value '{}' must be an integer between 0 and 20.", value))?;
+            if n > 20 {
+                return Err(format!(
+                    "Context message count '{}' must be between 0 and 20.",
+                    value
+                ));
+            }
         }
         "ai_chat_model" | "random_chime_model" | "memory_model" => {
             let val_lower = value.to_lowercase();

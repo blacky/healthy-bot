@@ -4,6 +4,7 @@
 pub mod chime;
 pub mod commands;
 pub mod db;
+pub mod embeds;
 pub mod events;
 pub mod markov;
 pub mod memory;
