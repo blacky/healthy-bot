@@ -112,8 +112,8 @@ fn parse_vxtwitter_fallback_response() {
         "user_name": "Charlie",
         "user_screen_name": "charlie_x",
         "media_extended": [
-            { "type": "video", "url": "https://video.twimg.com/clip.mp4" },
-            { "type": "image", "url": "https://pbs.twimg.com/media/pic.jpg" }
+            { "type": "video", "url": "https://video.twimg.com/clip.mp4", "thumbnail_url": "https://pbs.twimg.com/thumb.jpg" },
+            { "type": "image", "url": "https://pbs.twimg.com/media/pic.jpg", "altText": "A funny cat" }
         ],
         "qrt": {
             "text": "Quoted via vx",
@@ -128,9 +128,61 @@ fn parse_vxtwitter_fallback_response() {
     assert_eq!(tweet.text, "Fallback tweet body");
     assert_eq!(
         tweet.photo_urls,
-        vec!["https://pbs.twimg.com/media/pic.jpg"]
+        vec![
+            "https://pbs.twimg.com/media/pic.jpg",
+            "https://pbs.twimg.com/thumb.jpg",
+        ]
     );
+    assert_eq!(tweet.image_alts, vec!["A funny cat"]);
     assert_eq!(tweet.quote.unwrap().text, "Quoted via vx");
+}
+
+#[test]
+fn parse_fxtwitter_quoted_photo_alt_text_and_video_thumbnail() {
+    let raw = r#"{
+        "code": 200,
+        "tweet": {
+            "text": "Look at this screenshot",
+            "author": { "name": "Alice", "screen_name": "alice" },
+            "quote": {
+                "text": "Original chart",
+                "author": { "name": "Bob", "screen_name": "bob" },
+                "media": {
+                    "photos": [
+                        { "url": "https://pbs.twimg.com/media/quoted.png", "altText": "Bar chart showing growth" }
+                    ]
+                }
+            }
+        }
+    }"#;
+
+    let tweet = parse_fxtwitter_response(raw).expect("should parse quoted-photo tweet");
+    assert_eq!(
+        tweet.photo_urls,
+        vec!["https://pbs.twimg.com/media/quoted.png"]
+    );
+    assert_eq!(tweet.image_alts, vec!["Bar chart showing growth"]);
+    let formatted = format_fetched_tweet(&tweet);
+    assert!(formatted.contains("Image description: Bar chart showing growth"));
+
+    let raw_video = r#"{
+        "code": 200,
+        "tweet": {
+            "text": "Watch this clip",
+            "author": { "name": "Vid", "screen_name": "vid" },
+            "media": {
+                "videos": [
+                    { "thumbnail_url": "https://pbs.twimg.com/ext_tw_video_thumb/123.jpg" }
+                ]
+            }
+        }
+    }"#;
+
+    let vid_tweet = parse_fxtwitter_response(raw_video).expect("should parse video tweet");
+    assert_eq!(
+        vid_tweet.photo_urls,
+        vec!["https://pbs.twimg.com/ext_tw_video_thumb/123.jpg"]
+    );
 }
 
 // --- Discord embed formatting & deduplication ---

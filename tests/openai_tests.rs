@@ -187,3 +187,29 @@ fn model_supports_vision_matches_expected_families() {
     assert!(model_supports_vision("o3-mini"));
     assert!(!model_supports_vision("gpt-3.5-turbo"));
 }
+
+#[test]
+fn chat_message_content_display_shows_attached_image_counts() {
+    use healthy_bot::openai::{ChatMessageRequestContent, ContentPart, ImageUrlTarget};
+
+    let mixed = ChatMessageRequestContent::Parts(vec![
+        ContentPart::Text {
+            text: "Look at this tweet".to_string(),
+        },
+        ContentPart::ImageUrl {
+            image_url: ImageUrlTarget {
+                url: "data:image/jpeg;base64,AAA".to_string(),
+                detail: Some("low".to_string()),
+            },
+        },
+    ]);
+    assert_eq!(mixed.to_string(), "Look at this tweet [+1 image(s)]");
+
+    let image_only = ChatMessageRequestContent::Parts(vec![ContentPart::ImageUrl {
+        image_url: ImageUrlTarget {
+            url: "data:image/jpeg;base64,AAA".to_string(),
+            detail: Some("low".to_string()),
+        },
+    }]);
+    assert_eq!(image_only.to_string(), "[1 image(s)]");
+}

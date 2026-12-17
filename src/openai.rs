@@ -105,17 +105,29 @@ impl std::fmt::Display for ChatMessageRequestContent {
             Self::Text(s) => f.write_str(s),
             Self::Parts(parts) => {
                 let mut first = true;
+                let mut image_count = 0usize;
                 for part in parts {
-                    if let ContentPart::Text { text } = part {
-                        if !first {
-                            f.write_str(" ")?;
+                    match part {
+                        ContentPart::Text { text } => {
+                            if !first {
+                                f.write_str(" ")?;
+                            }
+                            f.write_str(text)?;
+                            first = false;
                         }
-                        f.write_str(text)?;
-                        first = false;
+                        ContentPart::ImageUrl { .. } => {
+                            image_count += 1;
+                        }
                     }
                 }
                 if first {
-                    f.write_str("[Image/Media]")?;
+                    if image_count > 0 {
+                        write!(f, "[{} image(s)]", image_count)?;
+                    } else {
+                        f.write_str("[Image/Media]")?;
+                    }
+                } else if image_count > 0 {
+                    write!(f, " [+{} image(s)]", image_count)?;
                 }
                 Ok(())
             }

@@ -269,6 +269,7 @@ pub struct FetchedTweet {
     pub article_text: Option<String>,
     pub quote: Option<Box<QuotedTweet>>,
     pub photo_urls: Vec<String>,
+    pub image_alts: Vec<String>,
 }
 
 // --- FxTwitter API JSON schema ---
@@ -300,11 +301,21 @@ struct FxAuthor {
 struct FxMedia {
     #[serde(default)]
     photos: Vec<FxPhoto>,
+    #[serde(default)]
+    videos: Vec<FxVideo>,
 }
 
 #[derive(Deserialize)]
 struct FxPhoto {
     url: String,
+    #[serde(rename = "altText", alias = "alt_text", default)]
+    alt_text: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FxVideo {
+    #[serde(default)]
+    thumbnail_url: String,
 }
 
 #[derive(Deserialize)]
@@ -375,6 +386,48 @@ pub fn parse_fxtwitter_response(raw: &str) -> Option<FetchedTweet> {
         None => (None, None),
     };
 
+    // Collect media URLs in priority order (capped at 2):
+    // outer photos -> quoted photos -> outer video thumbnails -> quoted video thumbnails.
+    let mut photo_urls: Vec<String> = Vec::new();
+    let mut image_alts: Vec<String> = Vec::new();
+    let mut video_thumbs: Vec<String> = Vec::new();
+
+    let push_unique = |list: &mut Vec<String>, url: &str, max: usize| {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() && list.len() < max && !list.iter().any(|u| u == trimmed) {
+            list.push(trimmed.to_string());
+        }
+    };
+
+    let mut collect_media = |media: Option<&FxMedia>| {
+        if let Some(m) = media {
+            for photo in &m.photos {
+                push_unique(&mut photo_urls, &photo.url, 2);
+                if let Some(alt) = photo
+                    .alt_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if image_alts.len() < 2 {
+                        image_alts.push(alt.to_string());
+                    }
+                }
+            }
+            for video in &m.videos {
+                push_unique(&mut video_thumbs, &video.thumbnail_url, 2);
+            }
+        }
+    };
+
+    collect_media(tweet.media.as_ref());
+    if let Some(q) = tweet.quote.as_deref() {
+        collect_media(q.media.as_ref());
+    }
+    for thumb in video_thumbs {
+        push_unique(&mut photo_urls, &thumb, 2);
+    }
+
     let quote = tweet.quote.and_then(|q| {
         let qtext = q.text.trim().to_string();
         if qtext.is_empty() {
@@ -391,18 +444,6 @@ pub fn parse_fxtwitter_response(raw: &str) -> Option<FetchedTweet> {
         }))
     });
 
-    let photo_urls: Vec<String> = tweet
-        .media
-        .map(|m| {
-            m.photos
-                .into_iter()
-                .map(|p| p.url.trim().to_string())
-                .filter(|u| !u.is_empty())
-                .take(2)
-                .collect()
-        })
-        .unwrap_or_default();
-
     if text.is_empty() && article_title.is_none() && article_text.is_none() && photo_urls.is_empty()
     {
         return None;
@@ -416,6 +457,7 @@ pub fn parse_fxtwitter_response(raw: &str) -> Option<FetchedTweet> {
         article_text,
         quote,
         photo_urls,
+        image_alts,
     })
 }
 
@@ -440,19 +482,55 @@ struct VxMediaItem {
     media_type: String,
     #[serde(default)]
     url: String,
+    #[serde(default)]
+    thumbnail_url: String,
+    #[serde(rename = "altText", alias = "alt_text", default)]
+    alt_text: Option<String>,
 }
 
 /// Parse a VxTwitter (`api.vxtwitter.com/Twitter/status/{id}`) JSON payload.
 pub fn parse_vxtwitter_response(raw: &str) -> Option<FetchedTweet> {
     let parsed: VxTwitterResponse = serde_json::from_str(raw).ok()?;
     let text = parsed.text.trim().to_string();
-    let photo_urls: Vec<String> = parsed
-        .media_extended
-        .into_iter()
-        .filter(|m| m.media_type.eq_ignore_ascii_case("image") && !m.url.trim().is_empty())
-        .map(|m| m.url.trim().to_string())
-        .take(2)
-        .collect();
+
+    let mut photo_urls: Vec<String> = Vec::new();
+    let mut image_alts: Vec<String> = Vec::new();
+    let mut video_thumbs: Vec<String> = Vec::new();
+
+    let push_unique = |list: &mut Vec<String>, url: &str, max: usize| {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() && list.len() < max && !list.iter().any(|u| u == trimmed) {
+            list.push(trimmed.to_string());
+        }
+    };
+
+    let mut collect_vx_media = |items: &[VxMediaItem]| {
+        for m in items {
+            if m.media_type.eq_ignore_ascii_case("image") {
+                push_unique(&mut photo_urls, &m.url, 2);
+                if let Some(alt) = m
+                    .alt_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if image_alts.len() < 2 {
+                        image_alts.push(alt.to_string());
+                    }
+                }
+            } else if !m.thumbnail_url.trim().is_empty() {
+                push_unique(&mut video_thumbs, &m.thumbnail_url, 2);
+            }
+        }
+    };
+
+    collect_vx_media(&parsed.media_extended);
+    if let Some(q) = parsed.qrt.as_deref() {
+        collect_vx_media(&q.media_extended);
+    }
+    for thumb in video_thumbs {
+        push_unique(&mut photo_urls, &thumb, 2);
+    }
 
     if text.is_empty() && photo_urls.is_empty() {
         return None;
@@ -479,6 +557,7 @@ pub fn parse_vxtwitter_response(raw: &str) -> Option<FetchedTweet> {
         article_text: None,
         quote,
         photo_urls,
+        image_alts,
     })
 }
 
@@ -496,6 +575,9 @@ pub fn format_fetched_tweet(tweet: &FetchedTweet) -> String {
 
     if !tweet.text.is_empty() {
         lines.push(truncate_str(&tweet.text, MAX_TWEET_TEXT_CHARS).into_owned());
+    }
+    for alt in &tweet.image_alts {
+        lines.push(format!("Image description: {}", truncate_str(alt, 400)));
     }
     if let Some(title) = tweet.article_title.as_deref() {
         lines.push(format!("Article: {}", title));

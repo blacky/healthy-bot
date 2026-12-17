@@ -387,30 +387,86 @@ async fn handle_ai_reply(
         content: ChatMessageRequestContent::Text(bot_context),
     });
 
-    // Emit channel lead-in context (text + pure Discord embeds, no external fetches).
+    // Enrich trigger message and reply chain with full tweets, Spotify oEmbed
+    // fallback, and Discord embeds. Allocate the outbound fetch budget newest-first
+    // so the trigger message and immediate parent always take priority.
+    let mut external_fetch_budget: usize = 3;
+    let trigger_display = display_message_text(ctx, new_message);
+    let enriched_trigger =
+        embeds::enrich_message(new_message, &trigger_display, &mut external_fetch_budget).await;
+
+    let chain_len = chain_messages.len();
+    let mut enriched_chain: Vec<Option<embeds::EnrichedMessage>> = vec![None; chain_len];
+    for idx in (0..chain_len).rev() {
+        let display = display_message_text(ctx, &chain_messages[idx]);
+        enriched_chain[idx] = Some(
+            embeds::enrich_message(&chain_messages[idx], &display, &mut external_fetch_budget)
+                .await,
+        );
+    }
+
+    // When there is no reply chain (standalone `@Mark` mention), enrich the most
+    // recent lead-in message that has a tweet/Spotify link or media so Mark can
+    // see its full text and vision images without requiring the user to click Reply.
+    let enriched_lead_in_idx: Option<usize> = if chain_messages.is_empty() {
+        lead_in_messages.iter().rposition(|m| {
+            !m.attachments.is_empty()
+                || !m.embeds.is_empty()
+                || !embeds::extract_tweet_ids(&m.content, &[]).is_empty()
+                || !embeds::extract_spotify_links(&m.content).is_empty()
+        })
+    } else {
+        None
+    };
+
+    // Emit channel lead-in context.
     let mut lead_in_chat_messages: Vec<ChatMessage> = Vec::new();
-    for msg in &lead_in_messages {
-        let mut text = display_message_text(ctx, msg);
-        if let Some(embed_block) = embeds::format_message_embeds_plain(msg) {
-            if text.is_empty() {
-                text = embed_block;
-            } else {
-                text = format!("{}\n{}", text, embed_block);
-            }
-        }
-        if text.is_empty() {
-            continue;
-        }
+    for (idx, msg) in lead_in_messages.iter().enumerate() {
         let role = if msg.author.id == self_id {
             "assistant"
         } else {
             "user"
         };
-        lead_in_chat_messages.push(ChatMessage {
-            role: role.to_string(),
-            name: Some(sanitize_name(&msg.author.name)),
-            content: ChatMessageRequestContent::Text(text),
-        });
+
+        if Some(idx) == enriched_lead_in_idx {
+            let display = display_message_text(ctx, msg);
+            let enriched = embeds::enrich_message(msg, &display, &mut external_fetch_budget).await;
+            if enriched.text.is_empty()
+                && msg.attachments.is_empty()
+                && enriched.image_urls.is_empty()
+            {
+                continue;
+            }
+            let content_payload = build_message_content(
+                &enriched.text,
+                &msg.attachments,
+                &enriched.image_urls,
+                supports_vision,
+            )
+            .await;
+            lead_in_chat_messages.push(ChatMessage {
+                role: role.to_string(),
+                name: Some(sanitize_name(&msg.author.name)),
+                content: content_payload,
+            });
+        } else {
+            let mut text = display_message_text(ctx, msg);
+            if let Some(embed_block) = embeds::format_message_embeds_plain(msg) {
+                if text.is_empty() {
+                    text = embed_block;
+                } else {
+                    text = format!("{}\n{}", text, embed_block);
+                }
+            }
+            if text.is_empty() {
+                continue;
+            }
+            lead_in_chat_messages.push(ChatMessage {
+                role: role.to_string(),
+                name: Some(sanitize_name(&msg.author.name)),
+                content: ChatMessageRequestContent::Text(text),
+            });
+        }
     }
 
     if !lead_in_chat_messages.is_empty() {
@@ -431,24 +487,6 @@ async fn handle_ai_reply(
                 content: ChatMessageRequestContent::Text("Direct reply thread:".to_string()),
             });
         }
-    }
-
-    // Enrich trigger message and reply chain with full tweets, Spotify oEmbed
-    // fallback, and Discord embeds. Allocate the outbound fetch budget newest-first
-    // so the trigger message and immediate parent always take priority.
-    let mut external_fetch_budget: usize = 3;
-    let trigger_display = display_message_text(ctx, new_message);
-    let enriched_trigger =
-        embeds::enrich_message(new_message, &trigger_display, &mut external_fetch_budget).await;
-
-    let chain_len = chain_messages.len();
-    let mut enriched_chain: Vec<Option<embeds::EnrichedMessage>> = vec![None; chain_len];
-    for idx in (0..chain_len).rev() {
-        let display = display_message_text(ctx, &chain_messages[idx]);
-        enriched_chain[idx] = Some(
-            embeds::enrich_message(&chain_messages[idx], &display, &mut external_fetch_budget)
-                .await,
-        );
     }
 
     for (idx, msg) in chain_messages.iter().enumerate() {
